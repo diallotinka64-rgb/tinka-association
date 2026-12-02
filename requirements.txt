@@ -7,3 +7,4 @@ supabase
 bcrypt
 qrcode[pil]
 itsdangerous
+openpyxl
