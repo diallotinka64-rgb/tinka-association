@@ -240,12 +240,28 @@ def charger_sans_erreur(table, colonnes="*", filtres=None) -> list:
 
 def charger_adherents() -> list:
     # On essaie d'abord avec la date d'inscription (pour le calcul des retards)
-    for cols in (COLONNES_ADHERENT + ",created_at", COLONNES_ADHERENT + ",date_adhesion", COLONNES_ADHERENT):
+    for cols in (COLONNES_ADHERENT + ",compte_cree,created_at", COLONNES_ADHERENT + ",compte_cree",
+                 COLONNES_ADHERENT + ",created_at", COLONNES_ADHERENT + ",date_adhesion", COLONNES_ADHERENT):
         try:
             return tout_charger("adherents", cols)
         except Exception:
             continue
     return []
+
+
+def sans_compte(a) -> bool:
+    """Fiche importée par le bureau : le membre n'a pas encore créé son espace."""
+    return (a or {}).get("compte_cree") is False
+
+
+def sans_accents(t) -> str:
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", str(t or "").lower()) if unicodedata.category(c) != "Mn")
+
+
+def cle_nom(prenom, nom) -> str:
+    """« Mamadou Diallo » et « DIALLO Mamadou » donnent la même clé."""
+    return " ".join(sorted(re.findall(r"[a-z0-9]+", sans_accents(f"{prenom} {nom}"))))
 
 
 def est_tresorier(user) -> bool:
@@ -308,7 +324,7 @@ def utilisateur_session(request: Request) -> Optional[dict]:
         return None
     res = supabase.table("adherents").select("*").eq("id", uid).limit(1).execute()
     user = res.data[0] if res.data else None
-    if not user or user.get("statut") != "actif":
+    if not user or user.get("statut") != "actif" or sans_compte(user):
         request.session.clear()
         return None
     user.pop("mot_de_passe", None)
@@ -669,7 +685,7 @@ def section_tresorerie(user, d, s, periodes) -> str:
 def json_membres(lignes) -> str:
     """Liste des membres actifs pour la recherche instantanée (avec leurs mois en retard)."""
     data = [{"id": a["id"], "n": f"{a.get('prenom', '')} {a.get('nom', '')}".strip(), "s": a.get("secteur") or "",
-             "t": a.get("telephone") or "", "r": manquants, "rl": [libelle_periode(p) for p in manquants]}
+             "t": a.get("telephone") or "", "c": 0 if sans_compte(a) else 1, "r": manquants, "rl": [libelle_periode(p) for p in manquants]}
             for _, a, manquants in lignes]
     return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
@@ -686,20 +702,38 @@ def lignes_decaissements(decs) -> str:
 
 def section_annuaire(user, d, s) -> str:
     admin = user.get("role") == "admin"
+    fiches = {}
+    for a in d["adherents"]:
+        if sans_compte(a):
+            fiches.setdefault(cle_nom(a.get("prenom"), a.get("nom")), []).append(a)
+    nb_sans = sum(len(v) for v in fiches.values())
     rows = ""
-    for a in sorted(d["adherents"], key=lambda x: (x.get("statut") != "en_attente", str(x.get("nom", "")).lower())):
+    for a in sorted(d["adherents"], key=lambda x: (x.get("statut") != "en_attente", sans_compte(x), str(x.get("nom", "")).lower())):
         actions = ""
+        doublon = ""
         if a.get("statut") == "en_attente":
             actions += f"""<form action="/admin/valider-adherent" method="POST" class="inline">{champ_user(user)}
               <input type="hidden" name="adherent_id" value="{h(a['id'])}"><button class="btn btn-vert btn-xs">✓ Valider</button></form>"""
-        if admin and a["id"] != user["id"]:
+        if not sans_compte(a):
+            for f in fiches.get(cle_nom(a.get("prenom"), a.get("nom")), []):
+                    doublon += f"""<div class="mt-1 text-[11px] text-amber-300">⚠️ Même nom qu'une fiche sans compte ({h(f.get('telephone') or 'sans numéro')})
+                  <form action="/admin/fusionner" method="POST" class="inline">{champ_user(user)}
+                  <input type="hidden" name="compte_id" value="{h(a['id'])}"><input type="hidden" name="fiche_id" value="{h(f['id'])}">
+                  <button class="underline font-bold" onclick="return confirm('Fusionner ? Les cotisations et présences de la fiche seront rattachées à ce compte, puis la fiche sera supprimée.')">Fusionner</button></form></div>"""
+        if sans_compte(a) and a.get("telephone"):
+            invit = (f"Bonjour {a.get('prenom', '')}, l'association {NOM_ASSO} a maintenant son application ! "
+                     f"Créez votre espace membre ici : {URL_SITE} (onglet « Inscription ») avec ce numéro : {a.get('telephone')}. "
+                     f"Vous y verrez vos cotisations et reçus.")
+            actions += f'<a href="{h(lien_whatsapp(a.get("telephone"), invit))}" target="_blank" rel="noopener" class="btn btn-vert btn-xs ml-1" title="Inviter à créer son espace">📲 Inviter</a>'
+
+        if admin and a["id"] != user["id"] and not sans_compte(a):
             opts = "".join(f'<option value="{r}" {"selected" if a.get("role") == r else ""}>{lbl}</option>'
                            for r, lbl in (("membre", "Membre"), ("tresorier", "Trésorier"), ("admin", "Admin")))
             actions += f"""<form action="/admin/changer-role" method="POST" class="inline ml-1">{champ_user(user)}
               <input type="hidden" name="adherent_id" value="{h(a['id'])}">
               <select name="nouveau_role" class="champ champ-xs w-auto inline-block"
                       onchange="if(confirm('Changer le rôle de ce membre ?')) this.form.submit(); else this.form.reset();">{opts}</select></form>"""
-        if a["id"] != user["id"] and a.get("statut") in ("actif", "inactif"):
+        if a["id"] != user["id"] and a.get("statut") in ("actif", "inactif") and not sans_compte(a):
             nouveau = "inactif" if a.get("statut") == "actif" else "actif"
             actions += f"""<form action="/admin/changer-statut" method="POST" class="inline ml-1">{champ_user(user)}
               <input type="hidden" name="adherent_id" value="{h(a['id'])}"><input type="hidden" name="statut" value="{nouveau}">
@@ -713,10 +747,10 @@ def section_annuaire(user, d, s) -> str:
         tel = f'<a href="{h(wa)}" target="_blank" rel="noopener" class="hover:text-emerald-300">{h(a.get("telephone"))}</a>' if wa else h(a.get("telephone"))
         rows += f"""
         <tr class="ligne" data-filtre="{h((str(a.get('prenom','')) + ' ' + str(a.get('nom','')) + ' ' + str(a.get('secteur','')) + ' ' + str(a.get('telephone',''))).lower())}"
-            data-etat="{h(a.get('statut'))}">
-          <td><b class="text-white">{h(a.get('prenom'))} {h(a.get('nom'))}</b></td>
+            data-etat="{h(a.get('statut'))}{' sans_compte' if sans_compte(a) else ' avec_compte'}">
+          <td><b class="text-white">{h(a.get('prenom'))} {h(a.get('nom'))}</b>{doublon}</td>
           <td>{badge(a.get('role'), 'violet' if a.get('role') == 'admin' else 'bleu' if a.get('role') == 'tresorier' else 'slate')}</td>
-          <td>{badge(str(a.get('statut') or '').replace('_', ' '), COULEUR_STATUT.get(a.get('statut'), 'slate'))}</td>
+          <td>{badge('sans compte', 'ambre') if sans_compte(a) else badge(str(a.get('statut') or '').replace('_', ' '), COULEUR_STATUT.get(a.get('statut'), 'slate'))}</td>
           <td class="text-slate-300">{h(a.get('secteur'))}</td>
           <td class="font-mono text-xs text-slate-400">{tel}</td>
           <td class="text-right whitespace-nowrap">{actions}</td>
@@ -729,18 +763,58 @@ def section_annuaire(user, d, s) -> str:
 
     return f"""
     <div class="carte">
-      <div class="entete-carte"><h2>👥 Annuaire ({len(d['adherents'])} inscrits · {len(s['actifs'])} actifs)</h2>
+      <div class="entete-carte"><h2>👥 Annuaire : {len(d['adherents'])} membres · {len(d['adherents']) - nb_sans} avec compte · {nb_sans} sans compte</h2>
         <div class="flex gap-2 flex-wrap">
           <select class="champ champ-xs w-auto" onchange="filtrerEtat(this, 'tab-annuaire')">
             <option value="">Tous statuts</option><option value="actif">Actifs</option>
-            <option value="en_attente">En attente</option><option value="inactif">Inactifs</option></select>
+            <option value="en_attente">En attente</option><option value="inactif">Inactifs</option>
+            <option value="sans_compte">Sans compte</option><option value="avec_compte">Avec compte</option></select>
           <input type="search" placeholder="Nom, secteur, téléphone…" class="champ champ-xs w-52" oninput="filtrerLignes(this, 'tab-annuaire')">
           <a href="/adherents/export-pdf" target="_blank" class="btn btn-rouge btn-xs">📄 PDF</a>
         </div></div>
       <div class="flex flex-wrap gap-1.5 mb-3">{puces}</div>
+      <p class="text-[11px] text-slate-400 mb-3">« Sans compte » : membre enregistré par le bureau, pas encore inscrit sur l'application.
+        Il n'est visible que par le bureau. Quand il s'inscrit avec le même numéro, sa fiche et ses cotisations sont retrouvées automatiquement.</p>
       <div class="zone-table max-h-[32rem]"><table id="tab-annuaire" class="tableau">
         <thead><tr><th>Nom</th><th>Rôle</th><th>Statut</th><th>Secteur</th><th>Téléphone</th><th class="text-right">Actions</th></tr></thead>
         <tbody>{rows or '<tr><td colspan="6" class="vide">Aucun adhérent.</td></tr>'}</tbody></table></div>
+    </div>
+    {carte_import(user)}"""
+
+
+def carte_import(user) -> str:
+    debut = periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
+    return f"""
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="carte">
+        <h2 class="titre">📥 Importer les membres non inscrits (Excel)</h2>
+        <form action="/admin/import-membres" method="POST" enctype="multipart/form-data" class="space-y-3">{champ_user(user)}
+          <label class="block border-2 border-dashed border-emerald-500/40 rounded-2xl p-5 text-center cursor-pointer hover:bg-white/5 transition">
+            <span class="text-3xl">📊</span>
+            <span id="nom-fichier-import" class="block text-sm font-bold text-emerald-300 mt-1">Choisir le fichier Excel (.xlsx) ou CSV</span>
+            <span class="block text-[11px] text-slate-400">Colonnes : Prénom, Nom, Téléphone, Secteur (Adresse facultative)</span>
+            <input type="file" name="fichier" accept=".xlsx,.csv" required class="hidden"
+                   onchange="document.getElementById('nom-fichier-import').textContent = '✅ ' + this.files[0].name">
+          </label>
+          <button class="btn btn-vert w-full">Vérifier le fichier (aperçu avant import)</button>
+          <a href="/admin/modele-import.xlsx" class="btn btn-gris btn-xs w-full">⬇️ Télécharger le modèle Excel</a>
+        </form>
+        <p class="text-[11px] text-slate-400 mt-3">Rien n'est enregistré avant votre confirmation. Les numéros déjà présents sont écartés automatiquement.</p>
+      </div>
+      <div class="carte">
+        <h2 class="titre">➕ Ajouter un membre sans compte</h2>
+        <form action="/admin/ajouter-membre" method="POST" class="space-y-3">{champ_user(user)}
+          <div class="grid grid-cols-2 gap-2">
+            <input name="prenom" maxlength="60" placeholder="Prénom" required class="champ">
+            <input name="nom" maxlength="60" placeholder="Nom" required class="champ">
+          </div>
+          <input name="telephone" type="tel" inputmode="tel" placeholder="Téléphone (important pour retrouver sa fiche)" class="champ">
+          <input name="secteur" maxlength="60" placeholder="Secteur" class="champ">
+          <label class="etiquette">Cotisations dues à partir de
+            <input type="month" name="debut" value="{debut}" class="champ mt-1"></label>
+          <button class="btn btn-bleu w-full">Ajouter la fiche</button>
+        </form>
+      </div>
     </div>"""
 
 
@@ -1091,7 +1165,7 @@ SCRIPTS = """
   function filtrerEtat(select, idConteneur) {
     const v = select.value;
     document.querySelectorAll('#' + idConteneur + ' .ligne').forEach(r =>
-      r.style.display = (!v || r.dataset.etat === v) ? '' : 'none');
+      r.style.display = (!v || (' ' + r.dataset.etat + ' ').includes(' ' + v + ' ')) ? '' : 'none');
   }
   function filtrerSelect(input, idSelect) {
     const v = sansAccent(input.value), sel = document.getElementById(idSelect);
@@ -1153,7 +1227,7 @@ SCRIPTS = """
       b.className = 'res-membre w-full text-left px-4 py-2.5 flex justify-between items-center gap-2 hover:bg-white/10 border-b border-white/5' + (i === 0 ? ' bg-white/10' : '');
       const g = document.createElement('div'); g.className = 'min-w-0';
       const nom = document.createElement('b'); nom.className = 'text-white text-sm block truncate'; nom.textContent = m.n;
-      const sous = document.createElement('span'); sous.className = 'text-[11px] text-slate-400'; sous.textContent = m.s + (m.t ? ' · ' + m.t : '');
+      const sous = document.createElement('span'); sous.className = 'text-[11px] text-slate-400'; sous.textContent = m.s + (m.t ? ' · ' + m.t : '') + (m.c ? '' : ' · sans compte');
       g.append(nom, sous);
       const etat = document.createElement('span');
       etat.className = 'badge ' + (m.r.length ? (m.r.length >= 3 ? 'badge-rouge' : 'badge-ambre') : 'badge-vert');
@@ -1674,6 +1748,9 @@ def login_form(request: Request, telephone: str = Form(""), mot_de_passe: str = 
     if trop_de_tentatives(cle):
         raise Redirection("/", "Trop de tentatives. Réessayez dans 15 minutes.")
     user = trouver_par_telephone(tel_norm) if tel_norm and mot_de_passe else None
+    if user and sans_compte(user):
+        raise Redirection("/", "Vous êtes déjà enregistré par le bureau, mais votre espace n'est pas encore créé : "
+                               "utilisez l'onglet « Inscription » avec ce numéro.", "info")
     if not user or not verifier_mdp(mot_de_passe, user.get("mot_de_passe", "")):
         _tentatives[cle].append(time.time())
         raise Redirection("/", "Numéro de téléphone ou mot de passe incorrect.")
@@ -1706,15 +1783,28 @@ async def creer_adherent_form(
         raise Redirection("/", "Numéro de téléphone invalide.")
     if len(mot_de_passe) < 6:
         raise Redirection("/", "Le mot de passe doit contenir au moins 6 caractères.")
-    if trouver_par_telephone(tel_norm):
-        raise Redirection("/", "Ce numéro est déjà associé à un compte.")
+    existant = trouver_par_telephone(tel_norm)
+    if existant and not sans_compte(existant):
+        raise Redirection("/", "Ce numéro est déjà associé à un compte. Utilisez « Connexion ».")
     try:
         photo = await photo_vers_base64(file_photo)
     except ValueError as e:
         raise Redirection("/", str(e))
+    if existant:
+        # Le bureau avait déjà créé sa fiche : on la complète au lieu d'en créer une seconde.
+        maj = {"mot_de_passe": hacher_mdp(mot_de_passe), "compte_cree": True, "statut": "en_attente",
+               "adresse": adresse or existant.get("adresse") or "",
+               "secteur": existant.get("secteur") or secteur,
+               "prenom": existant.get("prenom") or prenom, "nom": existant.get("nom") or nom}
+        if photo:
+            maj["photo_profil"] = photo
+        supabase.table("adherents").update(maj).eq("id", existant["id"]).execute()
+        raise Redirection("/", "Votre fiche membre a été retrouvée ✓ Après validation par le bureau, vous verrez "
+                               "toutes vos cotisations déjà enregistrées.", "succes")
     supabase.table("adherents").insert({
         "nom": nom, "prenom": prenom, "email": f"{tel_norm}@tinka.local", "telephone": tel_norm,
         "adresse": adresse, "secteur": secteur, "photo_profil": photo, "mot_de_passe": hacher_mdp(mot_de_passe),
+        "statut": "en_attente", "role": "membre",
     }).execute()
     raise Redirection("/", "Inscription envoyée ! Votre compte sera activé après validation par le bureau.", "succes")
 
@@ -1793,7 +1883,12 @@ def modifier_adherent(
         if len(nouveau_mdp.strip()) < 6:
             return retour("tab-adherents", "Mot de passe trop court (6 caractères minimum).", "erreur", request)
         maj["mot_de_passe"] = hacher_mdp(nouveau_mdp.strip())
-    supabase.table("adherents").update(maj).eq("id", adherent_id).execute()
+        maj["compte_cree"] = True  # le bureau crée l'accès d'un membre qui n'a pas de smartphone
+    try:
+        supabase.table("adherents").update(maj).eq("id", adherent_id).execute()
+    except Exception:
+        maj.pop("compte_cree", None)
+        supabase.table("adherents").update(maj).eq("id", adherent_id).execute()
     return retour("tab-adherents", "Informations mises à jour ✓", request=request)
 
 
@@ -2127,6 +2222,327 @@ def export_cotisations(request: Request):
     nom = f"cotisations_tinka_{datetime.date.today().isoformat()}.csv"
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{nom}"'})
+
+
+# =====================================================================
+#  MEMBRES SANS COMPTE : import Excel, ajout manuel, fusion
+# =====================================================================
+_imports = {}                     # aperçus en attente de confirmation (30 min)
+MAX_LIGNES_IMPORT = 2000
+
+ENTETES = {
+    "complet": ("nom complet", "nom et prenom", "prenom et nom", "nom prenom", "prenom nom", "noms et prenoms", "membre"),
+    "prenom": ("prenom", "prenoms", "first name"),
+    "nom": ("nom", "nom de famille", "last name"),
+    "telephone": ("telephone", "tel", "numero", "contact", "portable", "mobile", "phone", "whatsapp", "n tel", "num"),
+    "secteur": ("secteur", "quartier", "zone", "village", "localite", "section"),
+    "adresse": ("adresse", "domicile", "residence", "ville"),
+}
+
+
+def type_colonne(entete) -> Optional[str]:
+    e = " ".join(re.findall(r"[a-z0-9]+", sans_accents(entete)))
+    if not e:
+        return None
+    for cle in ("complet", "prenom", "telephone", "secteur", "adresse", "nom"):
+        if any(e == m or e.startswith(m + " ") for m in ENTETES[cle]):
+            return cle
+    if "tel" in e or "phone" in e:
+        return "telephone"
+    return None
+
+
+def valeur_cellule(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
+def lire_tableau(nom_fichier: str, contenu: bytes) -> list:
+    """Renvoie les lignes (listes de textes) d'un fichier .xlsx ou .csv."""
+    if nom_fichier.lower().endswith(".csv"):
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texte = contenu.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        sep = ";" if texte.count(";") >= texte.count(",") else ","
+        return [[c.strip() for c in ligne] for ligne in csv.reader(io.StringIO(texte), delimiter=sep)]
+    from openpyxl import load_workbook
+    try:
+        classeur = load_workbook(io.BytesIO(contenu), read_only=True, data_only=True)
+    except Exception:
+        raise ValueError("Fichier illisible : enregistrez-le au format Excel (.xlsx) ou CSV.")
+    feuille = classeur.worksheets[0]
+    return [[valeur_cellule(c) for c in ligne] for ligne in feuille.iter_rows(values_only=True)]
+
+
+def analyser_import(lignes: list, adherents: list) -> list:
+    # 1. Trouver la ligne d'en-tête dans les 10 premières lignes
+    colonnes, debut = {}, None
+    for i, ligne in enumerate(lignes[:10]):
+        trouve = {}
+        for j, cellule in enumerate(ligne):
+            t = type_colonne(cellule)
+            if t and t not in trouve:
+                trouve[t] = j
+        if ("nom" in trouve or "complet" in trouve) and len(trouve) >= 2:
+            colonnes, debut = trouve, i + 1
+            break
+    if debut is None:
+        raise ValueError("En-têtes introuvables : la première ligne doit contenir au moins « Nom » et « Téléphone ». "
+                         "Téléchargez le modèle Excel.")
+
+    par_tel = {normaliser_telephone(a.get("telephone")): a for a in adherents if a.get("telephone")}
+    par_nom = {}
+    for a in adherents:
+        par_nom.setdefault(cle_nom(a.get("prenom"), a.get("nom")), a)
+    vus_tel, vus_nom, resultat = set(), set(), []
+
+    def cell(ligne, cle):
+        j = colonnes.get(cle)
+        return ligne[j].strip() if j is not None and j < len(ligne) and ligne[j] else ""
+
+    for num, ligne in enumerate(lignes[debut:debut + MAX_LIGNES_IMPORT], start=debut + 1):
+        if not any(str(c).strip() for c in ligne):
+            continue
+        prenom, nom = cell(ligne, "prenom"), cell(ligne, "nom")
+        if not prenom and not nom and cell(ligne, "complet"):
+            mots = cell(ligne, "complet").split()
+            prenom, nom = " ".join(mots[:-1]), (mots[-1] if mots else "")
+        tel_brut = cell(ligne, "telephone")
+        tel = normaliser_telephone(tel_brut)
+        r = {"ligne": num, "prenom": prenom[:60], "nom": nom[:60], "telephone": tel,
+             "secteur": cell(ligne, "secteur")[:60], "adresse": cell(ligne, "adresse")[:150],
+             "etat": "nouveau", "note": "", "coche": True}
+        cle = cle_nom(prenom, nom)
+        if not (prenom or nom):
+            r.update(etat="ignore", note="Nom manquant", coche=False)
+        elif tel_brut and not 8 <= len(tel) <= 12:
+            r.update(etat="attention", note=f"Numéro invalide « {tel_brut} » : fiche créée sans numéro", telephone="")
+        if r["etat"] != "ignore" and r["telephone"]:
+            if r["telephone"] in par_tel:
+                a = par_tel[r["telephone"]]
+                r.update(etat="ignore", coche=False, note=f"Numéro déjà dans l'application ({a.get('prenom', '')} {a.get('nom', '')})")
+            elif r["telephone"] in vus_tel:
+                r.update(etat="ignore", coche=False, note="Numéro en double dans le fichier")
+        if r["etat"] != "ignore":
+            if cle in par_nom:
+                a = par_nom[cle]
+                r.update(etat="attention", coche=False,
+                         note=f"Même nom qu'un membre existant ({a.get('telephone') or 'sans numéro'}) : doublon probable")
+            elif cle in vus_nom:
+                r.update(etat="attention", coche=False, note="Même nom plus haut dans le fichier : vérifiez")
+            elif not r["telephone"] and not r["note"]:
+                r.update(etat="attention", note="Sans numéro : ne pourra pas être retrouvé automatiquement à l'inscription")
+        if r["telephone"]:
+            vus_tel.add(r["telephone"])
+        if cle:
+            vus_nom.add(cle)
+        resultat.append(r)
+    if not resultat:
+        raise ValueError("Aucune ligne de membre trouvée sous les en-têtes.")
+    return resultat
+
+
+def inserer_fiches(fiches: list, debut: str) -> int:
+    lignes = [{
+        "prenom": f["prenom"], "nom": f["nom"], "telephone": f["telephone"], "secteur": f["secteur"],
+        "adresse": f["adresse"], "email": f"{f['telephone'] or 'sans-tel-' + uuid.uuid4().hex[:10]}@tinka.local",
+        "mot_de_passe": "", "role": "membre", "statut": "actif", "compte_cree": False,
+        "created_at": f"{debut}-01T00:00:00+00:00",
+    } for f in fiches]
+    for i in range(0, len(lignes), 200):
+        lot = lignes[i:i + 200]
+        try:
+            supabase.table("adherents").insert(lot).execute()
+        except Exception as exc:
+            if "created_at" not in str(exc):
+                raise
+            supabase.table("adherents").insert([{k: v for k, v in x.items() if k != "created_at"} for x in lot]).execute()
+    return len(lignes)
+
+
+def page_apercu_import(user, jeton: str, resultat: list, nom_fichier: str) -> str:
+    nb = {e: sum(1 for r in resultat if r["etat"] == e) for e in ("nouveau", "attention", "ignore")}
+    debut = periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
+    couleurs = {"nouveau": "vert", "attention": "ambre", "ignore": "rouge"}
+    libelles = {"nouveau": "Nouveau", "attention": "À vérifier", "ignore": "Écarté"}
+    rows = ""
+    for i, r in enumerate(resultat):
+        case = ("" if r["etat"] == "ignore" else
+                f'<input type="checkbox" name="lignes" value="{i}" {"checked" if r["coche"] else ""} class="accent-emerald-500 w-4 h-4">')
+        rows += f"""<tr class="ligne" data-etat="{r['etat']}">
+          <td class="text-center">{case}</td><td class="text-slate-500 text-xs">{r['ligne']}</td>
+          <td><b class="text-white">{h(r['prenom'])} {h(r['nom'])}</b></td>
+          <td class="font-mono text-xs">{h(r['telephone'])}</td><td class="text-slate-300">{h(r['secteur'])}</td>
+          <td>{badge(libelles[r['etat']], couleurs[r['etat']])}<div class="text-[11px] text-slate-400 mt-1">{h(r['note'])}</div></td></tr>"""
+    return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Aperçu de l'import — Tinka</title>
+{HEAD_PWA}<script src="https://cdn.tailwindcss.com"></script>{STYLES}{SCRIPTS}</head>
+<body class="bg-gradient-to-tr from-slate-950 via-emerald-950 to-teal-950 bg-fixed text-slate-100 font-sans min-h-screen p-3 sm:p-6">
+<main class="max-w-5xl mx-auto space-y-4">
+  <div class="carte">
+    <h1 class="text-lg font-black text-white">📥 Aperçu de l'import : {h(nom_fichier)}</h1>
+    <p class="text-xs text-slate-400 mt-1">Rien n'est encore enregistré. Vérifiez puis confirmez en bas de la page.</p>
+    <div class="grid grid-cols-3 gap-3 mt-4">
+      {kpi("Nouveaux", str(nb['nouveau']), "seront ajoutés")}
+      {kpi("À vérifier", str(nb['attention']), "décochés si doublon probable", "amber")}
+      {kpi("Écartés", str(nb['ignore']), "déjà présents ou invalides", "rose")}
+    </div>
+  </div>
+  <form action="/admin/import-membres/confirmer" method="POST" class="space-y-4">{champ_user(user)}
+    <input type="hidden" name="jeton" value="{h(jeton)}">
+    <div class="carte">
+      <div class="entete-carte"><h2>Lignes du fichier</h2>
+        <select class="champ champ-xs w-auto" onchange="filtrerEtat(this, 'tab-import')">
+          <option value="">Toutes</option><option value="nouveau">Nouveaux</option>
+          <option value="attention">À vérifier</option><option value="ignore">Écartés</option></select></div>
+      <div class="zone-table max-h-[60vh]"><table id="tab-import" class="tableau">
+        <thead><tr><th>✓</th><th>Ligne</th><th>Nom</th><th>Téléphone</th><th>Secteur</th><th>État</th></tr></thead>
+        <tbody>{rows}</tbody></table></div>
+    </div>
+    <div class="carte space-y-3">
+      <label class="etiquette">Cotisations dues à partir de (pour le suivi des retards)
+        <input type="month" name="debut" value="{debut}" required class="champ mt-1 sm:w-60"></label>
+      <div class="flex flex-col sm:flex-row gap-2">
+        <button class="btn btn-vert flex-1" onclick="return confirm('Créer les fiches cochées ?')">✅ Importer les lignes cochées</button>
+        <a href="/dashboard#tab-adherents" class="btn btn-gris">Annuler</a>
+      </div>
+    </div>
+  </form>
+</main></body></html>"""
+
+
+@app.post("/admin/import-membres", response_class=HTMLResponse)
+async def import_membres(request: Request):
+    form = await request.form()
+    user = exiger(request, str(form.get("csrf", "")), BUREAU)
+    fichier = form.get("fichier")
+    if not fichier or not getattr(fichier, "filename", ""):
+        return retour("tab-adherents", "Choisissez un fichier Excel.", "erreur", request)
+    contenu = await fichier.read(5_000_001)
+    if len(contenu) > 5_000_000:
+        return retour("tab-adherents", "Fichier trop lourd (5 Mo maximum).", "erreur", request)
+    try:
+        resultat = analyser_import(lire_tableau(fichier.filename, contenu), charger_adherents())
+    except ValueError as e:
+        return retour("tab-adherents", str(e), "erreur", request)
+    maintenant = time.time()
+    for k in [k for k, v in _imports.items() if v["expire"] < maintenant]:
+        _imports.pop(k, None)
+    jeton = secrets.token_urlsafe(16)
+    _imports[jeton] = {"user": user["id"], "lignes": resultat, "expire": maintenant + 1800}
+    return HTMLResponse(page_apercu_import(user, jeton, resultat, fichier.filename))
+
+
+@app.post("/admin/import-membres/confirmer")
+async def confirmer_import(request: Request):
+    form = await request.form()
+    user = exiger(request, str(form.get("csrf", "")), BUREAU)
+    donnees = _imports.pop(str(form.get("jeton", "")), None)
+    if not donnees or donnees["user"] != user["id"] or donnees["expire"] < time.time():
+        return retour("tab-adherents", "Aperçu expiré : renvoyez le fichier.", "erreur", request)
+    debut = str(form.get("debut", ""))
+    if not periode_valide(debut):
+        debut = periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
+    choisis = {int(x) for x in form.getlist("lignes") if str(x).isdigit()}
+    # Nouvelle vérification au moment d'enregistrer (quelqu'un a pu s'inscrire entre-temps)
+    tels_existants = {normaliser_telephone(a.get("telephone")) for a in charger_adherents() if a.get("telephone")}
+    fiches, deja = [], 0
+    for i, r in enumerate(donnees["lignes"]):
+        if i not in choisis or r["etat"] == "ignore":
+            continue
+        if r["telephone"] and r["telephone"] in tels_existants:
+            deja += 1
+            continue
+        tels_existants.add(r["telephone"]) if r["telephone"] else None
+        fiches.append(r)
+    try:
+        n = inserer_fiches(fiches, debut) if fiches else 0
+    except Exception:
+        log.exception("Import membres")
+        return retour("tab-adherents", "Import impossible : exécutez d'abord le script supabase_migration.sql.", "erreur", request)
+    msg = f"{n} fiche(s) membre créée(s) ✓"
+    if deja:
+        msg += f" — {deja} écartée(s) car inscrite(s) entre-temps"
+    return retour("tab-adherents", msg, request=request)
+
+
+@app.post("/admin/ajouter-membre")
+def ajouter_membre(request: Request, prenom: str = Form(""), nom: str = Form(""), telephone: str = Form(""),
+                   secteur: str = Form(""), debut: str = Form(""), csrf: str = Form("")):
+    exiger(request, csrf, BUREAU)
+    prenom, nom, secteur = prenom.strip()[:60], nom.strip()[:60], secteur.strip()[:60]
+    tel = normaliser_telephone(telephone)
+    if not (prenom or nom):
+        return retour("tab-adherents", "Le nom est obligatoire.", "erreur", request)
+    if telephone.strip() and not 8 <= len(tel) <= 12:
+        return retour("tab-adherents", "Numéro de téléphone invalide.", "erreur", request)
+    if tel and trouver_par_telephone(tel):
+        return retour("tab-adherents", "Ce numéro existe déjà dans l'application.", "erreur", request)
+    cle = cle_nom(prenom, nom)
+    if any(cle_nom(a.get("prenom"), a.get("nom")) == cle for a in charger_adherents()) and not tel:
+        return retour("tab-adherents", "Un membre porte déjà ce nom : ajoutez son numéro pour les distinguer.", "erreur", request)
+    try:
+        inserer_fiches([{"prenom": prenom, "nom": nom, "telephone": tel, "secteur": secteur, "adresse": ""}],
+                       debut if periode_valide(debut) else periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0])
+    except Exception:
+        log.exception("Ajout membre")
+        return retour("tab-adherents", "Ajout impossible : exécutez d'abord le script supabase_migration.sql.", "erreur", request)
+    return retour("tab-adherents", f"Fiche de {prenom} {nom} créée ✓", request=request)
+
+
+@app.post("/admin/fusionner")
+def fusionner(request: Request, compte_id: int = Form(...), fiche_id: int = Form(...), csrf: str = Form("")):
+    """Un membre s'est inscrit avec un autre numéro que celui du fichier Excel :
+    on rattache l'historique de sa fiche à son nouveau compte, puis on supprime la fiche."""
+    exiger(request, csrf, BUREAU)
+    fiche = (supabase.table("adherents").select("*").eq("id", fiche_id).limit(1).execute().data or [None])[0]
+    compte = (supabase.table("adherents").select("id,secteur").eq("id", compte_id).limit(1).execute().data or [None])[0]
+    if not fiche or not compte or not sans_compte(fiche) or compte_id == fiche_id:
+        return retour("tab-adherents", "Fusion impossible.", "erreur", request)
+    for table in ("cotisations", "aides", "presences_association"):
+        try:
+            supabase.table(table).update({"adherent_id": compte_id}).eq("adherent_id", fiche_id).execute()
+        except Exception:
+            log.exception("Fusion %s", table)
+            return retour("tab-adherents", "Fusion interrompue, réessayez.", "erreur", request)
+    supabase.table("adherents").delete().eq("id", fiche_id).execute()
+    maj = {"statut": "actif"}
+    if not compte.get("secteur") and fiche.get("secteur"):
+        maj["secteur"] = fiche["secteur"]
+    supabase.table("adherents").update(maj).eq("id", compte_id).execute()
+    return retour("tab-adherents", "Fiches fusionnées ✓ Le compte est validé et retrouve tout son historique.", request=request)
+
+
+@app.get("/admin/modele-import.xlsx")
+def modele_import(request: Request):
+    exiger(request, roles=BUREAU)
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Membres"
+    ws.append(["Prénom", "Nom", "Téléphone", "Secteur", "Adresse"])
+    ws.append(["Mamadou", "Diallo", "620000000", "Diountou", ""])
+    ws.append(["Aïssatou", "Barry", "771234567", "Labé", ""])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="065F46")
+    for col, larg in zip("ABCDE", (18, 18, 16, 18, 24)):
+        ws.column_dimensions[col].width = larg
+    for ligne in ws.iter_rows(min_row=2, max_row=500, min_col=3, max_col=3):
+        for c in ligne:
+            c.number_format = "@"  # téléphone en texte : garde les zéros et indicatifs
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": 'attachment; filename="modele_import_membres.xlsx"'})
 
 
 # =====================================================================
