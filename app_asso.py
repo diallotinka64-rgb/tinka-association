@@ -5,7 +5,7 @@
 #  Variables d'environnement (Render → Environment) :
 #     SUPABASE_URL, SUPABASE_KEY      (déjà en place)
 #     SESSION_SECRET                  (NOUVEAU : longue chaîne aléatoire, à garder secrète)
-#     COTISATION_MENSUELLE            (optionnel, défaut 5000)
+#     COTISATION_MENSUELLE            (optionnel, défaut 2500 : montant si la fiche n'en précise pas)
 #  Commande de démarrage Render (inchangée) : uvicorn app_asso:app --host 0.0.0.0 --port $PORT
 # =====================================================================
 
@@ -34,6 +34,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 from supabase import Client, create_client
 
@@ -45,7 +47,7 @@ log = logging.getLogger("tinka")
 # ---------------------------------------------------------------------
 NOM_ASSO = "Tinka ka Mein Haaldi fotti"
 URL_SITE = os.getenv("APP_URL", "https://tinka-association.onrender.com")
-COTISATION_MENSUELLE = int(os.getenv("COTISATION_MENSUELLE", "5000"))
+COTISATION_MENSUELLE = int(os.getenv("COTISATION_MENSUELLE", "2500"))
 MOIS_SUIVIS = 6
 DEVISE = "CFA"
 TAILLE_MAX_PHOTO = 1_500_000  # 1,5 Mo
@@ -81,6 +83,9 @@ MOIS_FR = ["", "janvier", "février", "mars", "avril", "mai", "juin", "juillet",
 MOIS_COURT = ["", "Jan", "Fév", "Mar", "Avr", "Mai", "Juin", "Juil", "Aoû",
               "Sep", "Oct", "Nov", "Déc"]
 ROLES = ("membre", "tresorier", "admin")
+# Les 8 secteurs de l'association (modifiable sur Render : SECTEURS="A,B,C…")
+SECTEURS = [x.strip() for x in os.getenv(
+    "SECTEURS", "Kawary,Binde Pelloun,Kourabolol,Kadogol,Horé Tountoye,Jimbalaabé,Tinka Leye,Hollaadé").split(",") if x.strip()]
 
 # Colonnes lues pour les listes (sans la photo base64 ni le mot de passe : bien plus rapide)
 COLONNES_ADHERENT = "id,nom,prenom,telephone,secteur,role,statut"
@@ -240,13 +245,49 @@ def charger_sans_erreur(table, colonnes="*", filtres=None) -> list:
 
 def charger_adherents() -> list:
     # On essaie d'abord avec la date d'inscription (pour le calcul des retards)
-    for cols in (COLONNES_ADHERENT + ",compte_cree,created_at", COLONNES_ADHERENT + ",compte_cree",
+    for cols in (COLONNES_ADHERENT + ",compte_cree,created_at,cotisation_mensuelle",
+                 COLONNES_ADHERENT + ",compte_cree,created_at", COLONNES_ADHERENT + ",compte_cree",
                  COLONNES_ADHERENT + ",created_at", COLONNES_ADHERENT + ",date_adhesion", COLONNES_ADHERENT):
         try:
             return tout_charger("adherents", cols)
         except Exception:
             continue
     return []
+
+
+def _cle_secteur(t) -> str:
+    return re.sub(r"[^a-z0-9]", "", sans_accents(t))
+
+
+def secteur_canonique(t) -> str:
+    """« HORE TOUNTOYE », « hore-tountoye » ou « Horé Tountoyé » -> « Horé Tountoye ».
+    Un secteur inconnu est renvoyé tel quel (nettoyé)."""
+    brut = " ".join(str(t or "").split())
+    if not brut:
+        return ""
+    cle = _cle_secteur(brut)
+    connus = {_cle_secteur(x): x for x in SECTEURS}
+    if cle in connus:
+        return connus[cle]
+    import difflib
+    proche = difflib.get_close_matches(cle, list(connus), n=1, cutoff=0.82)
+    return connus[proche[0]] if proche else brut
+
+
+def options_secteurs(selection: str = "", vide: str = "— Choisir le secteur —") -> str:
+    sel = secteur_canonique(selection)
+    autres = [sel] if sel and sel not in SECTEURS else []
+    return (f'<option value="">{h(vide)}</option>' +
+            "".join(f'<option value="{h(x)}" {"selected" if x == sel else ""}>{h(x)}</option>' for x in SECTEURS + autres))
+
+
+def montant_du(a) -> float:
+    """Cotisation mensuelle propre au membre (2 500, 5 000, 10 000…), sinon le montant par défaut."""
+    try:
+        v = float((a or {}).get("cotisation_mensuelle") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if v > 0 else float(COTISATION_MENSUELLE)
 
 
 def sans_compte(a) -> bool:
@@ -285,6 +326,18 @@ async def gerer_redirection(request: Request, exc: Redirection):
     if exc.message:
         flash(request, exc.message, exc.type_msg)
     return RedirectResponse(exc.url, status_code=303)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def gerer_http(request: Request, exc):
+    """Page rechargée, bouton Retour ou lien périmé : au lieu d'un message technique
+    (« Method Not Allowed », « Not Found »), on revient proprement au tableau de bord."""
+    if request.method == "GET" and exc.status_code in (404, 405):
+        connecte = bool(request.session.get("user_id"))
+        if exc.status_code == 405:
+            flash(request, "La page a été rechargée : l'action n'a pas été répétée. Recommencez si besoin.", "info")
+        return RedirectResponse("/dashboard" if connecte else "/", status_code=303)
+    return await http_exception_handler(request, exc)
 
 
 @app.exception_handler(Exception)
@@ -532,7 +585,7 @@ def options_membres(actifs) -> str:
 # ---------------------------------------------------------------------
 def section_tresorerie(user, d, s, periodes) -> str:
     courant = periodes[-1]
-    objectif = COTISATION_MENSUELLE * len(s["actifs"])
+    objectif = sum(montant_du(a) for a in s["actifs"])
 
     # Retards (contrôle sur les MOIS_SUIVIS derniers mois, et non plus seulement le mois en cours)
     lignes = []
@@ -547,10 +600,10 @@ def section_tresorerie(user, d, s, periodes) -> str:
             liste = ", ".join(libelle_periode(p) for p in manquants)
             msg = (f"Bonjour {a.get('prenom','')}, petit rappel de l'association Tinka : "
                    f"cotisation(s) en attente pour {liste} "
-                   f"(total {montant(nb * COTISATION_MENSUELLE)} {DEVISE}). Merci de régulariser. 🙏")
+                   f"(total {montant(nb * montant_du(a))} {DEVISE}). Merci de régulariser. 🙏")
             wa = lien_whatsapp(a.get("telephone"), msg)
             btn = f'<a href="{h(wa)}" target="_blank" rel="noopener" class="btn btn-vert btn-xs">💬 Relancer</a>' if wa else ""
-            etat = (f'{badge(f"{nb} mois · {montant(nb * COTISATION_MENSUELLE)} {DEVISE}", "rouge" if nb >= 3 else "ambre")}'
+            etat = (f'{badge(f"{nb} mois · {montant(nb * montant_du(a))} {DEVISE}", "rouge" if nb >= 3 else "ambre")}'
                     f'<div class="text-[10px] text-slate-400 mt-1">{h(liste)}</div>')
         else:
             btn, etat = "", badge("À jour ✓", "vert")
@@ -558,7 +611,7 @@ def section_tresorerie(user, d, s, periodes) -> str:
         <tr class="ligne" data-filtre="{h((str(a.get('prenom','')) + ' ' + str(a.get('nom','')) + ' ' + str(a.get('secteur',''))).lower())}"
             data-etat="{'retard' if nb else 'ajour'}">
           <td><b class="text-white">{h(a.get('prenom'))} {h(a.get('nom'))}</b>
-              <span class="text-xs text-slate-400">({h(a.get('secteur'))})</span></td>
+              <span class="text-xs text-slate-400">({h(a.get('secteur'))} · {h(montant(montant_du(a)))}/mois)</span></td>
           <td class="text-right">{etat}</td>
           <td class="text-right w-28">{btn}</td>
         </tr>"""
@@ -610,6 +663,8 @@ def section_tresorerie(user, d, s, periodes) -> str:
       {graphique_barres(s['par_mois'], objectif)}
     </div>
 
+    {section_recap_secteurs(d, s)}
+
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="carte">
         <h2 class="titre">➕ Saisir une cotisation</h2>
@@ -630,7 +685,7 @@ def section_tresorerie(user, d, s, periodes) -> str:
           </div>
           <div class="grid grid-cols-2 gap-3">
             <label class="etiquette">Période<input type="month" name="periode" id="periode-cotis" value="{courant}" required class="champ mt-1"></label>
-            <label class="etiquette">Montant ({DEVISE})<input type="number" name="montant" min="1" step="1"
+            <label class="etiquette">Montant ({DEVISE})<input type="number" name="montant" id="montant-cotis" min="1" step="1"
                    value="{COTISATION_MENSUELLE}" required class="champ mt-1"></label>
           </div>
           <select name="mode_paiement" class="champ">
@@ -685,9 +740,70 @@ def section_tresorerie(user, d, s, periodes) -> str:
 def json_membres(lignes) -> str:
     """Liste des membres actifs pour la recherche instantanée (avec leurs mois en retard)."""
     data = [{"id": a["id"], "n": f"{a.get('prenom', '')} {a.get('nom', '')}".strip(), "s": a.get("secteur") or "",
-             "t": a.get("telephone") or "", "c": 0 if sans_compte(a) else 1, "r": manquants, "rl": [libelle_periode(p) for p in manquants]}
+             "t": a.get("telephone") or "", "c": 0 if sans_compte(a) else 1, "m": montant_du(a), "r": manquants, "rl": [libelle_periode(p) for p in manquants]}
             for _, a, manquants in lignes]
     return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def recap_secteurs(d: dict, actifs: list, annee: int, aujourd_hui: Optional[datetime.date] = None) -> list:
+    """Une ligne par secteur : membres, à jour, mois payés, versé, retard à ce jour, reste sur l'année."""
+    aujourd_hui = aujourd_hui or datetime.date.today()
+    dernier = 12 if annee < aujourd_hui.year else (aujourd_hui.month if annee == aujourd_hui.year else 0)
+    payes, verse = {}, {}
+    for c in d.get("cotisations", []):
+        p = str(c.get("periode", ""))[:7]
+        if est_valide(c) and p.startswith(f"{annee}-"):
+            payes.setdefault(c.get("adherent_id"), set()).add(p)
+            verse[c.get("adherent_id")] = verse.get(c.get("adherent_id"), 0) + float(c.get("montant") or 0)
+    courant = f"{aujourd_hui.year}-{aujourd_hui.month:02d}"
+    lignes = {x: {"secteur": x, "membres": 0, "sans_compte": 0, "a_jour": 0, "mois": 0, "verse": 0.0, "retard": 0.0, "reste": 0.0}
+              for x in SECTEURS}
+    for a in actifs:
+        sect = secteur_canonique(a.get("secteur")) or "Sans secteur"
+        L = lignes.setdefault(sect, {"secteur": sect, "membres": 0, "sans_compte": 0, "a_jour": 0, "mois": 0,
+                                     "verse": 0.0, "retard": 0.0, "reste": 0.0})
+        mt, deb, pp = montant_du(a), debut_adhesion(a), payes.get(a["id"], set())
+        L["membres"] += 1
+        L["sans_compte"] += sans_compte(a)
+        L["a_jour"] += courant in pp  # mois en cours payé
+        L["mois"] += len(pp)
+        L["verse"] += verse.get(a["id"], 0)
+        dus = [f"{annee}-{m:02d}" for m in range(1, 13) if not deb or f"{annee}-{m:02d}" >= deb]
+        L["retard"] += mt * sum(1 for p in dus if p <= f"{annee}-{dernier:02d}" and p not in pp)
+        L["reste"] += mt * sum(1 for p in dus if p not in pp)
+    return [L for L in lignes.values() if L["membres"] or L["secteur"] in SECTEURS]
+
+
+def section_recap_secteurs(d, s) -> str:
+    annee = datetime.date.today().year
+    lignes = recap_secteurs(d, s["actifs"], annee)
+    tot = {k: sum(L[k] for L in lignes) for k in ("membres", "sans_compte", "a_jour", "mois", "verse", "retard", "reste")}
+    def ligne(L, total=False):
+        taux = round(100 * L["a_jour"] / L["membres"]) if L["membres"] else 0
+        cls = "font-black text-white bg-white/5" if total else ""
+        nom = "TOTAL" if total else h(L["secteur"])
+        return f"""<tr class="{cls}">
+          <td class="whitespace-nowrap"><b class="{'text-white' if L['secteur'] in SECTEURS or total else 'text-amber-300'}">{nom}</b></td>
+          <td class="text-center">{L['membres']}{f'<div class="text-[10px] text-slate-500">dont {L["sans_compte"]} sans compte</div>' if L['sans_compte'] else ''}</td>
+          <td class="min-w-[7rem]"><div class="flex items-center gap-2"><div class="jauge flex-1"><div style="width:{taux}%"></div></div>
+              <span class="text-xs font-bold w-14 text-right">{L['a_jour']}/{L['membres']}</span></div></td>
+          <td class="text-center">{L['mois']}</td>
+          <td class="text-right whitespace-nowrap font-bold text-emerald-300">{h(montant(L['verse']))}</td>
+          <td class="text-right whitespace-nowrap font-bold {'text-red-300' if L['retard'] else 'text-slate-500'}">{h(montant(L['retard']))}</td>
+          <td class="text-right whitespace-nowrap text-slate-300">{h(montant(L['reste']))}</td></tr>"""
+    corps = "".join(ligne(L) for L in lignes) + ligne(dict(tot, secteur="TOTAL"), total=True)
+    return f"""
+    <div class="carte">
+      <div class="entete-carte"><h2>🗂️ Récapitulatif par secteur — {annee}</h2>
+        <a href="/admin/grille-annuelle.xlsx?annee={annee}" class="btn btn-gris btn-xs">⬇️ Grille annuelle Excel (par secteur)</a></div>
+      <div class="zone-table max-h-none"><table class="tableau">
+        <thead><tr><th>Secteur</th><th class="text-center">Membres</th><th>À jour ({MOIS_FR[datetime.date.today().month]})</th>
+          <th class="text-center">Mois payés</th><th class="text-right">Versé {annee}</th><th class="text-right">Retard à ce jour</th>
+          <th class="text-right">Reste sur l'année</th></tr></thead>
+        <tbody>{corps}</tbody></table></div>
+      <p class="text-[11px] text-slate-400 mt-2">Montants en {DEVISE}, calculés automatiquement avec la cotisation mensuelle de chaque membre.
+        « Retard à ce jour » : mois échus non payés depuis janvier (ou depuis l'arrivée du membre). « Reste sur l'année » : tous les mois non payés jusqu'en décembre.</p>
+    </div>"""
 
 
 def lignes_decaissements(decs) -> str:
@@ -742,24 +858,36 @@ def section_annuaire(user, d, s) -> str:
         peut_modifier = admin or a.get("role") != "admin"
         actions += "" if not peut_modifier else (f"""<button type="button" class="btn btn-bleu btn-xs ml-1" onclick="ouvrirEdition(this)"
               data-id="{h(a['id'])}" data-prenom="{h(a.get('prenom'))}" data-nom="{h(a.get('nom'))}"
-              data-telephone="{h(a.get('telephone'))}" data-secteur="{h(a.get('secteur'))}">✏️</button>""")
+              data-telephone="{h(a.get('telephone'))}" data-secteur="{h(secteur_canonique(a.get('secteur')))}"
+              data-cotisation="{h(a.get('cotisation_mensuelle') or '')}">✏️</button>""")
         wa = lien_whatsapp(a.get("telephone"), f"Bonjour {a.get('prenom','')}, ")
         tel = f'<a href="{h(wa)}" target="_blank" rel="noopener" class="hover:text-emerald-300">{h(a.get("telephone"))}</a>' if wa else h(a.get("telephone"))
         rows += f"""
         <tr class="ligne" data-filtre="{h((str(a.get('prenom','')) + ' ' + str(a.get('nom','')) + ' ' + str(a.get('secteur','')) + ' ' + str(a.get('telephone',''))).lower())}"
-            data-etat="{h(a.get('statut'))}{' sans_compte' if sans_compte(a) else ' avec_compte'}">
+            data-etat="{h(a.get('statut'))}{' sans_compte' if sans_compte(a) else ' avec_compte'}{'' if secteur_canonique(a.get('secteur')) in SECTEURS else ' secteur_a_corriger'}">
           <td><b class="text-white">{h(a.get('prenom'))} {h(a.get('nom'))}</b>{doublon}</td>
           <td>{badge(a.get('role'), 'violet' if a.get('role') == 'admin' else 'bleu' if a.get('role') == 'tresorier' else 'slate')}</td>
           <td>{badge('sans compte', 'ambre') if sans_compte(a) else badge(str(a.get('statut') or '').replace('_', ' '), COULEUR_STATUT.get(a.get('statut'), 'slate'))}</td>
-          <td class="text-slate-300">{h(a.get('secteur'))}</td>
+          <td class="text-slate-300">{h(secteur_canonique(a.get('secteur')))}<div class="text-[10px] text-slate-500">{h(montant(montant_du(a)))} {DEVISE}/mois</div></td>
           <td class="font-mono text-xs text-slate-400">{tel}</td>
           <td class="text-right whitespace-nowrap">{actions}</td>
         </tr>"""
 
     secteurs = {}
     for a in s["actifs"]:
-        secteurs[a.get("secteur") or "—"] = secteurs.get(a.get("secteur") or "—", 0) + 1
-    puces = "".join(f'<span class="badge badge-slate">{h(k)} · {v}</span>' for k, v in sorted(secteurs.items(), key=lambda t: -t[1]))
+        k = secteur_canonique(a.get("secteur")) or "Sans secteur"
+        secteurs[k] = secteurs.get(k, 0) + 1
+    puces = "".join(f'<span class="badge {"badge-slate" if k in SECTEURS else "badge-ambre"}">{h(k)} · {v}</span>'
+                    for k, v in sorted(secteurs.items(), key=lambda t: (t[0] not in SECTEURS, SECTEURS.index(t[0]) if t[0] in SECTEURS else 0)))
+    a_harmoniser = sum(1 for a in d["adherents"] if a.get("secteur") and secteur_canonique(a["secteur"]) in SECTEURS
+                       and secteur_canonique(a["secteur"]) != a["secteur"])
+    hors_liste = sum(1 for a in d["adherents"] if secteur_canonique(a.get("secteur")) not in SECTEURS)
+    if a_harmoniser or hors_liste:
+        puces += f"""<div class="w-full alerte alerte-ambre mt-2 text-xs flex flex-wrap items-center justify-between gap-2">
+          <span>{f"{a_harmoniser} fiche(s) avec un secteur mal écrit (majuscules, accents…). " if a_harmoniser else ""}
+          {f"{hors_liste} fiche(s) sans secteur ou hors des {len(SECTEURS)} secteurs : corrigez-les avec ✏️ (filtre « Secteur à corriger »)." if hors_liste else ""}</span>
+          {f'<form action="/admin/harmoniser-secteurs" method="POST">{champ_user(user)}<button class="btn btn-ambre btn-xs">Corriger l&#x27;orthographe automatiquement</button></form>' if a_harmoniser else ""}
+        </div>"""
 
     return f"""
     <div class="carte">
@@ -768,7 +896,8 @@ def section_annuaire(user, d, s) -> str:
           <select class="champ champ-xs w-auto" onchange="filtrerEtat(this, 'tab-annuaire')">
             <option value="">Tous statuts</option><option value="actif">Actifs</option>
             <option value="en_attente">En attente</option><option value="inactif">Inactifs</option>
-            <option value="sans_compte">Sans compte</option><option value="avec_compte">Avec compte</option></select>
+            <option value="sans_compte">Sans compte</option><option value="avec_compte">Avec compte</option>
+            <option value="secteur_a_corriger">Secteur à corriger</option></select>
           <input type="search" placeholder="Nom, secteur, téléphone…" class="champ champ-xs w-52" oninput="filtrerLignes(this, 'tab-annuaire')">
           <a href="/adherents/export-pdf" target="_blank" class="btn btn-rouge btn-xs">📄 PDF</a>
         </div></div>
@@ -792,7 +921,8 @@ def carte_import(user) -> str:
           <label class="block border-2 border-dashed border-emerald-500/40 rounded-2xl p-5 text-center cursor-pointer hover:bg-white/5 transition">
             <span class="text-3xl">📊</span>
             <span id="nom-fichier-import" class="block text-sm font-bold text-emerald-300 mt-1">Choisir le fichier Excel (.xlsx) ou CSV</span>
-            <span class="block text-[11px] text-slate-400">Colonnes : Prénom, Nom, Téléphone, Secteur (Adresse facultative)</span>
+            <span class="block text-[11px] text-slate-400">Colonnes : Prénom, Nom, Téléphone, Secteur, Cotisation mensuelle,
+              et si vous les avez, les mois JAN à DEC (« V » = payé). Une feuille par secteur est aussi acceptée.</span>
             <input type="file" name="fichier" accept=".xlsx,.csv" required class="hidden"
                    onchange="document.getElementById('nom-fichier-import').textContent = '✅ ' + this.files[0].name">
           </label>
@@ -809,7 +939,10 @@ def carte_import(user) -> str:
             <input name="nom" maxlength="60" placeholder="Nom" required class="champ">
           </div>
           <input name="telephone" type="tel" inputmode="tel" placeholder="Téléphone (important pour retrouver sa fiche)" class="champ">
-          <input name="secteur" maxlength="60" placeholder="Secteur" class="champ">
+          <div class="grid grid-cols-2 gap-2">
+            <select name="secteur" required class="champ">{options_secteurs()}</select>
+            <input name="cotisation_mensuelle" type="number" min="0" step="500" placeholder="Cotisation / mois" class="champ">
+          </div>
           <label class="etiquette">Cotisations dues à partir de
             <input type="month" name="debut" value="{debut}" class="champ mt-1"></label>
           <button class="btn btn-bleu w-full">Ajouter la fiche</button>
@@ -1004,7 +1137,7 @@ def section_membre(user, d, periodes) -> str:
     if manquants:
         etat = f"""<div class="alerte alerte-ambre">⚠️ <b>{len(manquants)} mois en attente</b> :
             {h(', '.join(libelle_periode(p) for p in manquants))}
-            — {h(montant(len(manquants) * COTISATION_MENSUELLE))} {DEVISE}</div>"""
+            — {h(montant(len(manquants) * montant_du(user)))} {DEVISE}</div>"""
         periode_defaut = manquants[0]
     else:
         etat = '<div class="alerte alerte-vert">✅ Vous êtes à jour de vos cotisations. Merci !</div>'
@@ -1063,7 +1196,7 @@ def section_membre(user, d, periodes) -> str:
         <form action="/initier-paiement-passerelle" method="POST" class="space-y-3">{champ_user(user)}
           <div class="grid grid-cols-2 gap-3">
             <label class="etiquette">Mois<input type="month" name="periode" value="{periode_defaut}" required class="champ mt-1 text-center"></label>
-            <label class="etiquette">Montant ({DEVISE})<input type="number" name="montant" value="{COTISATION_MENSUELLE}" min="1" required class="champ mt-1 text-center"></label>
+            <label class="etiquette">Montant ({DEVISE})<input type="number" name="montant" value="{montant_du(user):.0f}" min="1" required class="champ mt-1 text-center"></label>
           </div>
           <div class="grid grid-cols-2 gap-3">
             <button name="operateur" value="WaveSandbox" class="btn w-full bg-gradient-to-r from-cyan-600 to-blue-600 text-white">💙 Wave</button>
@@ -1195,7 +1328,7 @@ SCRIPTS = """
   }
   function ouvrirEdition(btn) {
     const m = document.getElementById('modale-edition');
-    for (const k of ['id', 'prenom', 'nom', 'telephone', 'secteur'])
+    for (const k of ['id', 'prenom', 'nom', 'telephone', 'secteur', 'cotisation'])
       m.querySelector('[data-champ="' + k + '"]').value = btn.dataset[k] || '';
     m.querySelector('#titre-edition').textContent = (btn.dataset.prenom || '') + ' ' + (btn.dataset.nom || '');
     m.classList.remove('hidden'); m.classList.add('flex');
@@ -1254,8 +1387,10 @@ SCRIPTS = """
   function choisirMembre(m) {
     document.getElementById('adherent-cotis').value = m.id;
     document.getElementById('choix-nom').textContent = '✅ ' + m.n + (m.s ? ' (' + m.s + ')' : '');
-    document.getElementById('choix-info').textContent = m.r.length ? 'En retard : ' + m.rl.join(', ') : 'À jour de ses cotisations';
+    document.getElementById('choix-info').textContent = (m.m ? m.m.toLocaleString('fr-FR') + ' / mois · ' : '') +
+      (m.r.length ? 'En retard : ' + m.rl.join(', ') : 'À jour de ses cotisations');
     if (m.r.length) document.getElementById('periode-cotis').value = m.r[0];
+    if (m.m) document.getElementById('montant-cotis').value = m.m;
     document.getElementById('choix-cotis').classList.remove('hidden');
     document.getElementById('recherche-cotis').parentElement.classList.add('hidden');
     document.getElementById('resultats-cotis').classList.add('hidden');
@@ -1403,7 +1538,9 @@ def modale_edition(user) -> str:
             <label class="etiquette">Prénom<input name="prenom" data-champ="prenom" required class="champ mt-1"></label>
             <label class="etiquette">Nom<input name="nom" data-champ="nom" required class="champ mt-1"></label>
             <label class="etiquette">Téléphone<input name="telephone" data-champ="telephone" type="tel" required class="champ mt-1"></label>
-            <label class="etiquette">Secteur<input name="secteur" data-champ="secteur" required class="champ mt-1"></label>
+            <label class="etiquette">Secteur<select name="secteur" data-champ="secteur" required class="champ mt-1">{options_secteurs()}</select></label>
+            <label class="etiquette col-span-2">Cotisation mensuelle ({DEVISE})<input type="number" name="cotisation_mensuelle" data-champ="cotisation"
+                   min="0" step="500" placeholder="ex : 2500" class="champ mt-1"></label>
           </div>
           <label class="etiquette text-amber-300">🔐 Nouveau mot de passe (optionnel)
             <input type="password" name="nouveau_mdp" minlength="6" autocomplete="new-password"
@@ -1694,7 +1831,7 @@ def afficher_portail(request: Request):
         </div>
         <label class="etiquette">Téléphone<input type="tel" name="telephone" inputmode="tel" placeholder="ex : 776510244" required class="champ mt-1"></label>
         <label class="etiquette">Adresse<input name="adresse" maxlength="150" required class="champ mt-1"></label>
-        <label class="etiquette">Secteur<input name="secteur" maxlength="60" required class="champ mt-1"></label>
+        <label class="etiquette">Secteur<select name="secteur" required class="champ mt-1">{options_secteurs()}</select></label>
         <label class="etiquette">Photo de profil (optionnel, 1,5 Mo max)
           <input type="file" name="file_photo" accept="image/jpeg,image/png,image/webp"
                  class="w-full text-xs text-slate-300 mt-1 file:py-2 file:px-3 file:rounded-xl file:border-0 file:bg-emerald-500/20 file:text-emerald-300 file:font-semibold"></label>
@@ -1777,6 +1914,7 @@ async def creer_adherent_form(
         raise Redirection("/", "Page expirée, veuillez réessayer.")
     tel_norm = normaliser_telephone(telephone)
     nom, prenom, adresse, secteur = (x.strip()[:150] for x in (nom, prenom, adresse, secteur))
+    secteur = secteur_canonique(secteur)[:60]
     if not (nom and prenom and secteur):
         raise Redirection("/", "Nom, prénom et secteur sont obligatoires.")
     if not 8 <= len(tel_norm) <= 12:
@@ -1867,6 +2005,7 @@ def changer_statut(request: Request, adherent_id: int = Form(...), statut: str =
 def modifier_adherent(
     request: Request, adherent_id: int = Form(...), nom: str = Form(""), prenom: str = Form(""),
     telephone: str = Form(""), secteur: str = Form(""), nouveau_mdp: str = Form(""), csrf: str = Form(""),
+    cotisation_mensuelle: str = Form(""),
 ):
     user = exiger(request, csrf, BUREAU)
     cible = (supabase.table("adherents").select("id,role").eq("id", adherent_id).limit(1).execute().data or [None])[0]
@@ -1878,7 +2017,9 @@ def modifier_adherent(
     existant = trouver_par_telephone(tel_norm) if tel_norm else None
     if existant and existant["id"] != adherent_id:
         return retour("tab-adherents", "Ce numéro appartient déjà à un autre membre.", "erreur", request)
-    maj = {"nom": nom.strip()[:60], "prenom": prenom.strip()[:60], "telephone": tel_norm, "secteur": secteur.strip()[:60]}
+    maj = {"nom": nom.strip()[:60], "prenom": prenom.strip()[:60], "telephone": tel_norm, "secteur": secteur_canonique(secteur)[:60]}
+    if cotisation_mensuelle.strip().isdigit():
+        maj["cotisation_mensuelle"] = int(cotisation_mensuelle.strip()) or None
     if nouveau_mdp.strip():
         if len(nouveau_mdp.strip()) < 6:
             return retour("tab-adherents", "Mot de passe trop court (6 caractères minimum).", "erreur", request)
@@ -1888,6 +2029,7 @@ def modifier_adherent(
         supabase.table("adherents").update(maj).eq("id", adherent_id).execute()
     except Exception:
         maj.pop("compte_cree", None)
+        maj.pop("cotisation_mensuelle", None)
         supabase.table("adherents").update(maj).eq("id", adherent_id).execute()
     return retour("tab-adherents", "Informations mises à jour ✓", request=request)
 
@@ -2231,20 +2373,30 @@ _imports = {}                     # aperçus en attente de confirmation (30 min)
 MAX_LIGNES_IMPORT = 2000
 
 ENTETES = {
-    "complet": ("nom complet", "nom et prenom", "prenom et nom", "nom prenom", "prenom nom", "noms et prenoms", "membre"),
+    "complet": ("nom complet", "nom et prenom", "prenom et nom", "nom prenom", "prenom nom", "noms et prenoms",
+                "prenoms et noms", "prenoms et nom", "membre"),
     "prenom": ("prenom", "prenoms", "first name"),
-    "nom": ("nom", "nom de famille", "last name"),
-    "telephone": ("telephone", "tel", "numero", "contact", "portable", "mobile", "phone", "whatsapp", "n tel", "num"),
-    "secteur": ("secteur", "quartier", "zone", "village", "localite", "section"),
+    "nom": ("nom", "noms", "nom de famille", "last name"),
+    "telephone": ("telephone", "tel", "numero", "contact", "portable", "mobile", "phone", "whatsapp", "n tel", "num", "n telephone"),
+    "secteur": ("secteur", "quartier", "zone", "village", "localite", "section", "liste"),
     "adresse": ("adresse", "domicile", "residence", "ville"),
+    "montant": ("cotisation mensuelle", "cotisation", "cotis", "cotis mois", "montant mensuel", "mensualite", "cotisation mois"),
 }
+NOMS_MOIS = {1: ("jan", "janv", "janvier"), 2: ("fev", "fevr", "fevrier"), 3: ("mar", "mars"), 4: ("avr", "avril"),
+             5: ("mai",), 6: ("juin",), 7: ("juil", "juillet"), 8: ("aout", "aou"), 9: ("sep", "sept", "septembre"),
+             10: ("oct", "octobre"), 11: ("nov", "novembre"), 12: ("dec", "decembre")}
+FEUILLES_GENERIQUES = ("sheet", "feuil", "feuille", "membres", "liste", "import", "")
 
 
-def type_colonne(entete) -> Optional[str]:
+def type_colonne(entete):
+    """Renvoie le type d'une colonne : 'prenom', 'telephone', ('mois', 3)…"""
     e = " ".join(re.findall(r"[a-z0-9]+", sans_accents(entete)))
     if not e:
         return None
-    for cle in ("complet", "prenom", "telephone", "secteur", "adresse", "nom"):
+    for m, noms in NOMS_MOIS.items():
+        if e in noms:
+            return ("mois", m)
+    for cle in ("complet", "montant", "prenom", "telephone", "secteur", "adresse", "nom"):
         if any(e == m or e.startswith(m + " ") for m in ENTETES[cle]):
             return cle
     if "tel" in e or "phone" in e:
@@ -2261,8 +2413,9 @@ def valeur_cellule(v) -> str:
 
 
 def lire_tableau(nom_fichier: str, contenu: bytes) -> list:
-    """Renvoie les lignes (listes de textes) d'un fichier .xlsx ou .csv."""
+    """Renvoie [(nom_de_feuille, lignes)] pour un .xlsx (toutes les feuilles) ou un .csv."""
     if nom_fichier.lower().endswith(".csv"):
+        texte = ""
         for enc in ("utf-8-sig", "cp1252", "latin-1"):
             try:
                 texte = contenu.decode(enc)
@@ -2270,146 +2423,227 @@ def lire_tableau(nom_fichier: str, contenu: bytes) -> list:
             except UnicodeDecodeError:
                 continue
         sep = ";" if texte.count(";") >= texte.count(",") else ","
-        return [[c.strip() for c in ligne] for ligne in csv.reader(io.StringIO(texte), delimiter=sep)]
+        return [("", [[c.strip() for c in ligne] for ligne in csv.reader(io.StringIO(texte), delimiter=sep)])]
     from openpyxl import load_workbook
     try:
         classeur = load_workbook(io.BytesIO(contenu), read_only=True, data_only=True)
     except Exception:
         raise ValueError("Fichier illisible : enregistrez-le au format Excel (.xlsx) ou CSV.")
-    feuille = classeur.worksheets[0]
-    return [[valeur_cellule(c) for c in ligne] for ligne in feuille.iter_rows(values_only=True)]
+    return [(f.title, [[valeur_cellule(c) for c in ligne] for ligne in f.iter_rows(values_only=True)])
+            for f in classeur.worksheets]
 
 
-def analyser_import(lignes: list, adherents: list) -> list:
-    # 1. Trouver la ligne d'en-tête dans les 10 premières lignes
-    colonnes, debut = {}, None
-    for i, ligne in enumerate(lignes[:10]):
-        trouve = {}
-        for j, cellule in enumerate(ligne):
-            t = type_colonne(cellule)
-            if t and t not in trouve:
-                trouve[t] = j
-        if ("nom" in trouve or "complet" in trouve) and len(trouve) >= 2:
-            colonnes, debut = trouve, i + 1
-            break
-    if debut is None:
-        raise ValueError("En-têtes introuvables : la première ligne doit contenir au moins « Nom » et « Téléphone ». "
-                         "Téléchargez le modèle Excel.")
+def meme_secteur(a, b) -> bool:
+    a, b = sans_accents(a).strip(), sans_accents(b).strip()
+    return not a or not b or a == b
 
+
+def lire_montant(t) -> Optional[int]:
+    chiffres = re.sub(r"\D", "", str(t or ""))
+    return int(chiffres) if chiffres and 0 < int(chiffres) < 10_000_000 else None
+
+
+def analyser_import(feuilles: list, adherents: list) -> list:
     par_tel = {normaliser_telephone(a.get("telephone")): a for a in adherents if a.get("telephone")}
     par_nom = {}
     for a in adherents:
-        par_nom.setdefault(cle_nom(a.get("prenom"), a.get("nom")), a)
-    vus_tel, vus_nom, resultat = set(), set(), []
+        par_nom.setdefault(cle_nom(a.get("prenom"), a.get("nom")), []).append(a)
+    vus_tel, vus_nom, resultat, entetes_trouvees = set(), {}, [], False
 
-    def cell(ligne, cle):
-        j = colonnes.get(cle)
-        return ligne[j].strip() if j is not None and j < len(ligne) and ligne[j] else ""
-
-    for num, ligne in enumerate(lignes[debut:debut + MAX_LIGNES_IMPORT], start=debut + 1):
-        if not any(str(c).strip() for c in ligne):
+    for nom_feuille, lignes in feuilles:
+        colonnes, mois_cols, debut = {}, {}, None
+        for i, ligne in enumerate(lignes[:10]):
+            trouve, mois = {}, {}
+            for j, cellule in enumerate(ligne):
+                t = type_colonne(cellule)
+                if isinstance(t, tuple):
+                    mois.setdefault(t[1], j)
+                elif t and t not in trouve:
+                    trouve[t] = j
+            a_nom = "nom" in trouve or "complet" in trouve or "prenom" in trouve
+            if a_nom and ("telephone" in trouve or "montant" in trouve or len(mois) >= 3):
+                colonnes, mois_cols, debut = trouve, mois, i + 1
+                break
+        if debut is None or re.search(r"verif|recap|anomal|note|total|synthese", sans_accents(nom_feuille)):
             continue
-        prenom, nom = cell(ligne, "prenom"), cell(ligne, "nom")
-        if not prenom and not nom and cell(ligne, "complet"):
-            mots = cell(ligne, "complet").split()
-            prenom, nom = " ".join(mots[:-1]), (mots[-1] if mots else "")
-        tel_brut = cell(ligne, "telephone")
-        tel = normaliser_telephone(tel_brut)
-        r = {"ligne": num, "prenom": prenom[:60], "nom": nom[:60], "telephone": tel,
-             "secteur": cell(ligne, "secteur")[:60], "adresse": cell(ligne, "adresse")[:150],
-             "etat": "nouveau", "note": "", "coche": True}
-        cle = cle_nom(prenom, nom)
-        if not (prenom or nom):
-            r.update(etat="ignore", note="Nom manquant", coche=False)
-        elif tel_brut and not 8 <= len(tel) <= 12:
-            r.update(etat="attention", note=f"Numéro invalide « {tel_brut} » : fiche créée sans numéro", telephone="")
-        if r["etat"] != "ignore" and r["telephone"]:
-            if r["telephone"] in par_tel:
-                a = par_tel[r["telephone"]]
-                r.update(etat="ignore", coche=False, note=f"Numéro déjà dans l'application ({a.get('prenom', '')} {a.get('nom', '')})")
-            elif r["telephone"] in vus_tel:
-                r.update(etat="ignore", coche=False, note="Numéro en double dans le fichier")
-        if r["etat"] != "ignore":
-            if cle in par_nom:
-                a = par_nom[cle]
-                r.update(etat="attention", coche=False,
-                         note=f"Même nom qu'un membre existant ({a.get('telephone') or 'sans numéro'}) : doublon probable")
-            elif cle in vus_nom:
-                r.update(etat="attention", coche=False, note="Même nom plus haut dans le fichier : vérifiez")
-            elif not r["telephone"] and not r["note"]:
-                r.update(etat="attention", note="Sans numéro : ne pourra pas être retrouvé automatiquement à l'inscription")
-        if r["telephone"]:
-            vus_tel.add(r["telephone"])
-        if cle:
-            vus_nom.add(cle)
-        resultat.append(r)
+        entetes_trouvees = True
+        secteur_feuille = "" if sans_accents(nom_feuille).strip().rstrip("0123456789 ") in FEUILLES_GENERIQUES else nom_feuille.strip()
+
+        def cell(ligne, cle):
+            j = colonnes.get(cle)
+            return str(ligne[j]).strip() if j is not None and j < len(ligne) and ligne[j] else ""
+
+        for num, ligne in enumerate(lignes[debut:debut + MAX_LIGNES_IMPORT], start=debut + 1):
+            if not any(str(c).strip() for c in ligne):
+                continue
+            prenom, nom = cell(ligne, "prenom"), cell(ligne, "nom")
+            if not prenom and not nom and cell(ligne, "complet"):
+                mots = cell(ligne, "complet").split()
+                prenom, nom = " ".join(mots[:-1]), (mots[-1] if mots else "")
+            if sans_accents(f"{prenom} {nom}").strip() in ("total", "total general", "sous total"):
+                continue
+            tel_brut = cell(ligne, "telephone")
+            tel = normaliser_telephone(tel_brut)
+            payes = sorted(m for m, j in mois_cols.items() if j < len(ligne) and str(ligne[j] or "").strip()
+                           and sans_accents(ligne[j]).strip() not in ("0", "non", "n", "-", "x non"))
+            r = {"feuille": nom_feuille, "ligne": num, "prenom": prenom[:60], "nom": nom[:60], "telephone": tel,
+                 "secteur": secteur_canonique(cell(ligne, "secteur") or secteur_feuille)[:60], "adresse": cell(ligne, "adresse")[:150],
+                 "montant": lire_montant(cell(ligne, "montant")), "mois": payes,
+                 "etat": "nouveau", "note": "", "coche": True, "existant_id": None}
+            cle = cle_nom(prenom, nom)
+            if not (prenom or nom):
+                r.update(etat="ignore", note="Nom manquant", coche=False)
+            elif tel_brut and not 8 <= len(tel) <= 12:
+                r.update(etat="attention", note=f"Numéro incomplet « {tel_brut} » : fiche créée sans numéro", telephone="")
+            if r["etat"] != "ignore" and r["telephone"]:
+                if r["telephone"] in par_tel:
+                    a = par_tel[r["telephone"]]
+                    qui = f"{a.get('prenom', '')} {a.get('nom', '')}".strip()
+                    if payes:
+                        r.update(etat="existant", existant_id=a["id"],
+                                 note=f"Déjà dans l'application ({qui}) : seuls ses mois payés seront ajoutés (sans doublon)")
+                    else:
+                        r.update(etat="ignore", coche=False, note=f"Déjà dans l'application ({qui})")
+                elif r["telephone"] in vus_tel:
+                    r.update(etat="ignore", coche=False, note="Numéro en double dans le fichier")
+            if r["secteur"] and r["secteur"] not in SECTEURS and r["etat"] != "ignore":
+                r["note"] = (r["note"] + " · " if r["note"] else "") + f"Secteur « {r['secteur']} » inconnu"
+                if r["etat"] == "nouveau":
+                    r["etat"] = "attention"
+            if r["etat"] in ("nouveau", "attention"):
+                # Homonymes : seulement s'ils sont dans le même secteur et qu'aucun numéro ne les distingue
+                def confondable(sect, t):
+                    return meme_secteur(sect, r["secteur"]) and not (t and r["telephone"] and t != r["telephone"])
+                proche = next((a for a in par_nom.get(cle, [])
+                               if confondable(a.get("secteur"), normaliser_telephone(a.get("telephone")))), None)
+                if proche:
+                    r.update(etat="attention", coche=False,
+                             note=f"Même nom qu'un membre existant du même secteur ({proche.get('telephone') or 'sans numéro'}) : doublon probable")
+                elif any(confondable(sect, t) for sect, t in vus_nom.get(cle, [])):
+                    r.update(etat="attention", coche=False, note="Même nom plus haut dans le même secteur, sans numéro pour les distinguer : vérifiez")
+                elif not r["telephone"] and not r["note"]:
+                    r.update(etat="attention", note="Sans numéro : sa fiche devra être fusionnée s'il s'inscrit")
+            if r["telephone"]:
+                vus_tel.add(r["telephone"])
+            if cle:
+                vus_nom.setdefault(cle, []).append((r["secteur"], r["telephone"]))
+            resultat.append(r)
+    if not entetes_trouvees:
+        raise ValueError("En-têtes introuvables : la première ligne doit contenir au moins « Nom » et « Téléphone ». "
+                         "Téléchargez le modèle Excel.")
     if not resultat:
         raise ValueError("Aucune ligne de membre trouvée sous les en-têtes.")
     return resultat
 
 
-def inserer_fiches(fiches: list, debut: str) -> int:
-    lignes = [{
-        "prenom": f["prenom"], "nom": f["nom"], "telephone": f["telephone"], "secteur": f["secteur"],
-        "adresse": f["adresse"], "email": f"{f['telephone'] or 'sans-tel-' + uuid.uuid4().hex[:10]}@tinka.local",
-        "mot_de_passe": "", "role": "membre", "statut": "actif", "compte_cree": False,
-        "created_at": f"{debut}-01T00:00:00+00:00",
-    } for f in fiches]
+def inserer_fiches(fiches: list, debut: str) -> dict:
+    """Crée les fiches sans compte. Renvoie {index de la fiche: id créé}."""
+    lignes = []
+    for f in fiches:
+        f["_email"] = f"{f['telephone'] or 'sans-tel-' + uuid.uuid4().hex[:10]}@tinka.local"
+        ligne = {
+            "prenom": f["prenom"], "nom": f["nom"], "telephone": f["telephone"], "secteur": f["secteur"],
+            "adresse": f["adresse"], "email": f["_email"], "mot_de_passe": "", "role": "membre", "statut": "actif",
+            "compte_cree": False, "created_at": f"{debut}-01T00:00:00+00:00",
+        }
+        if f.get("montant"):
+            ligne["cotisation_mensuelle"] = f["montant"]
+        lignes.append(ligne)
+    ids = {}
     for i in range(0, len(lignes), 200):
         lot = lignes[i:i + 200]
         try:
-            supabase.table("adherents").insert(lot).execute()
+            res = supabase.table("adherents").insert(lot).execute()
         except Exception as exc:
             if "created_at" not in str(exc):
                 raise
-            supabase.table("adherents").insert([{k: v for k, v in x.items() if k != "created_at"} for x in lot]).execute()
+            res = supabase.table("adherents").insert([{k: v for k, v in x.items() if k != "created_at"} for x in lot]).execute()
+        for x in (res.data or []):
+            ids[x.get("email")] = x.get("id")
+    if len(ids) < len(lignes):  # certaines bases ne renvoient pas les lignes créées
+        manquants = [f["_email"] for f in fiches if f["_email"] not in ids]
+        for i in range(0, len(manquants), 100):
+            for x in (supabase.table("adherents").select("id,email").in_("email", manquants[i:i + 100]).execute().data or []):
+                ids[x["email"]] = x["id"]
+    return {f["_email"]: ids.get(f["_email"]) for f in fiches}
+
+
+def inserer_historique(lignes: list) -> int:
+    for i in range(0, len(lignes), 500):
+        supabase.table("cotisations").insert(lignes[i:i + 500]).execute()
     return len(lignes)
 
 
 def page_apercu_import(user, jeton: str, resultat: list, nom_fichier: str) -> str:
-    nb = {e: sum(1 for r in resultat if r["etat"] == e) for e in ("nouveau", "attention", "ignore")}
-    debut = periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
-    couleurs = {"nouveau": "vert", "attention": "ambre", "ignore": "rouge"}
-    libelles = {"nouveau": "Nouveau", "attention": "À vérifier", "ignore": "Écarté"}
+    etats = ("nouveau", "existant", "attention", "ignore")
+    nb = {e: sum(1 for r in resultat if r["etat"] == e) for e in etats}
+    nb_mois = sum(len(r["mois"]) for r in resultat if r["etat"] != "ignore")
+    a_des_mois = any(r["mois"] for r in resultat)
+    annee = datetime.date.today().year
+    debut = f"{annee}-01" if a_des_mois else periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
+    couleurs = {"nouveau": "vert", "existant": "bleu", "attention": "ambre", "ignore": "rouge"}
+    libelles = {"nouveau": "Nouveau", "existant": "Déjà inscrit", "attention": "À vérifier", "ignore": "Écarté"}
+    plusieurs_feuilles = len({r["feuille"] for r in resultat}) > 1
     rows = ""
     for i, r in enumerate(resultat):
         case = ("" if r["etat"] == "ignore" else
                 f'<input type="checkbox" name="lignes" value="{i}" {"checked" if r["coche"] else ""} class="accent-emerald-500 w-4 h-4">')
-        rows += f"""<tr class="ligne" data-etat="{r['etat']}">
-          <td class="text-center">{case}</td><td class="text-slate-500 text-xs">{r['ligne']}</td>
-          <td><b class="text-white">{h(r['prenom'])} {h(r['nom'])}</b></td>
-          <td class="font-mono text-xs">{h(r['telephone'])}</td><td class="text-slate-300">{h(r['secteur'])}</td>
+        mois_txt = " ".join(MOIS_COURT[m] for m in r["mois"])
+        rows += f"""<tr class="ligne" data-etat="{r['etat']}" data-filtre="{h(sans_accents(r['prenom'] + ' ' + r['nom'] + ' ' + r['secteur'] + ' ' + r['telephone']))}">
+          <td class="text-center">{case}</td>
+          <td class="text-slate-500 text-xs whitespace-nowrap">{h(r['feuille']) + ' · ' if plusieurs_feuilles else ''}{r['ligne']}</td>
+          <td><b class="text-white">{h(r['prenom'])} {h(r['nom'])}</b><div class="text-[11px] text-slate-400">{h(r['secteur'])}</div></td>
+          <td class="font-mono text-xs">{h(r['telephone'])}</td>
+          <td class="text-xs whitespace-nowrap">{h(montant(r['montant'])) if r['montant'] else '<span class="text-slate-500">—</span>'}</td>
+          <td class="text-[11px] text-emerald-300" title="{h(mois_txt)}">{len(r['mois']) or ''}{(' : ' + h(mois_txt)) if r['mois'] and len(r['mois']) < 12 else (' : toute l&#x27;année' if len(r['mois']) == 12 else '')}</td>
           <td>{badge(libelles[r['etat']], couleurs[r['etat']])}<div class="text-[11px] text-slate-400 mt-1">{h(r['note'])}</div></td></tr>"""
+    bloc_mois = f"""
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="etiquette">Année des mois cochés (JAN à DEC)
+          <input type="number" name="annee" value="{annee}" min="2015" max="2100" required class="champ mt-1"></label>
+        <label class="etiquette">Cotisations dues à partir de
+          <input type="month" name="debut" value="{debut}" required class="champ mt-1"></label>
+      </div>
+      <p class="text-[11px] text-slate-400">Les mois déjà payés sont enregistrés comme <b>régularisations validées</b> :
+        ils apparaissent dans l'historique et les reçus des membres, mais ne modifient pas le solde de caisse
+        (l'argent est déjà dans votre solde initial). Un mois déjà enregistré pour un membre n'est jamais ajouté deux fois.</p>""" if a_des_mois else f"""
+      <label class="etiquette">Cotisations dues à partir de
+        <input type="month" name="debut" value="{debut}" required class="champ mt-1 sm:w-60"></label>
+      <input type="hidden" name="annee" value="{annee}">"""
     return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Aperçu de l'import — Tinka</title>
 {HEAD_PWA}<script src="https://cdn.tailwindcss.com"></script>{STYLES}{SCRIPTS}</head>
 <body class="bg-gradient-to-tr from-slate-950 via-emerald-950 to-teal-950 bg-fixed text-slate-100 font-sans min-h-screen p-3 sm:p-6">
-<main class="max-w-5xl mx-auto space-y-4">
+<main class="max-w-6xl mx-auto space-y-4">
   <div class="carte">
     <h1 class="text-lg font-black text-white">📥 Aperçu de l'import : {h(nom_fichier)}</h1>
     <p class="text-xs text-slate-400 mt-1">Rien n'est encore enregistré. Vérifiez puis confirmez en bas de la page.</p>
-    <div class="grid grid-cols-3 gap-3 mt-4">
-      {kpi("Nouveaux", str(nb['nouveau']), "seront ajoutés")}
+    <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-4">
+      {kpi("Nouveaux", str(nb['nouveau']), "fiches à créer")}
+      {kpi("Déjà inscrits", str(nb['existant']), "mois payés à compléter", "sky")}
       {kpi("À vérifier", str(nb['attention']), "décochés si doublon probable", "amber")}
       {kpi("Écartés", str(nb['ignore']), "déjà présents ou invalides", "rose")}
+      {kpi("Mois payés", str(nb_mois), "dans le fichier", "sky")}
     </div>
   </div>
   <form action="/admin/import-membres/confirmer" method="POST" class="space-y-4">{champ_user(user)}
     <input type="hidden" name="jeton" value="{h(jeton)}">
     <div class="carte">
-      <div class="entete-carte"><h2>Lignes du fichier</h2>
-        <select class="champ champ-xs w-auto" onchange="filtrerEtat(this, 'tab-import')">
-          <option value="">Toutes</option><option value="nouveau">Nouveaux</option>
-          <option value="attention">À vérifier</option><option value="ignore">Écartés</option></select></div>
+      <div class="entete-carte"><h2>Lignes du fichier ({len(resultat)})</h2>
+        <div class="flex gap-2 flex-wrap">
+          <select class="champ champ-xs w-auto" onchange="filtrerEtat(this, 'tab-import')">
+            <option value="">Toutes</option><option value="nouveau">Nouveaux</option><option value="existant">Déjà inscrits</option>
+            <option value="attention">À vérifier</option><option value="ignore">Écartés</option></select>
+          <input type="search" placeholder="Nom, secteur…" class="champ champ-xs w-40" oninput="filtrerLignes(this, 'tab-import')">
+        </div></div>
       <div class="zone-table max-h-[60vh]"><table id="tab-import" class="tableau">
-        <thead><tr><th>✓</th><th>Ligne</th><th>Nom</th><th>Téléphone</th><th>Secteur</th><th>État</th></tr></thead>
+        <thead><tr><th>✓</th><th>Ligne</th><th>Nom</th><th>Téléphone</th><th>/mois</th><th>Mois payés</th><th>État</th></tr></thead>
         <tbody>{rows}</tbody></table></div>
     </div>
     <div class="carte space-y-3">
-      <label class="etiquette">Cotisations dues à partir de (pour le suivi des retards)
-        <input type="month" name="debut" value="{debut}" required class="champ mt-1 sm:w-60"></label>
+      {bloc_mois}
       <div class="flex flex-col sm:flex-row gap-2">
-        <button class="btn btn-vert flex-1" onclick="return confirm('Créer les fiches cochées ?')">✅ Importer les lignes cochées</button>
+        <button class="btn btn-vert flex-1" onclick="return confirm('Importer les lignes cochées ?')">✅ Importer les lignes cochées</button>
         <a href="/dashboard#tab-adherents" class="btn btn-gris">Annuler</a>
       </div>
     </div>
@@ -2417,7 +2651,7 @@ def page_apercu_import(user, jeton: str, resultat: list, nom_fichier: str) -> st
 </main></body></html>"""
 
 
-@app.post("/admin/import-membres", response_class=HTMLResponse)
+@app.post("/admin/import-membres")
 async def import_membres(request: Request):
     form = await request.form()
     user = exiger(request, str(form.get("csrf", "")), BUREAU)
@@ -2435,8 +2669,18 @@ async def import_membres(request: Request):
     for k in [k for k, v in _imports.items() if v["expire"] < maintenant]:
         _imports.pop(k, None)
     jeton = secrets.token_urlsafe(16)
-    _imports[jeton] = {"user": user["id"], "lignes": resultat, "expire": maintenant + 1800}
-    return HTMLResponse(page_apercu_import(user, jeton, resultat, fichier.filename))
+    _imports[jeton] = {"user": user["id"], "lignes": resultat, "expire": maintenant + 1800, "fichier": fichier.filename}
+    # Redirection vers une adresse propre : l'aperçu peut être rechargé sans erreur
+    return RedirectResponse(f"/admin/import-membres/apercu?jeton={jeton}", status_code=303)
+
+
+@app.get("/admin/import-membres/apercu", response_class=HTMLResponse)
+def apercu_import(request: Request, jeton: str = ""):
+    user = exiger(request, roles=BUREAU)
+    donnees = _imports.get(jeton)
+    if not donnees or donnees["user"] != user["id"] or donnees["expire"] < time.time():
+        return retour("tab-adherents", "Aperçu expiré ou déjà importé : renvoyez le fichier si besoin.", "info", request)
+    return HTMLResponse(page_apercu_import(user, jeton, donnees["lignes"], donnees.get("fichier", "")))
 
 
 @app.post("/admin/import-membres/confirmer")
@@ -2449,34 +2693,78 @@ async def confirmer_import(request: Request):
     debut = str(form.get("debut", ""))
     if not periode_valide(debut):
         debut = periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0]
+    annee = str(form.get("annee", ""))
+    annee = int(annee) if annee.isdigit() and 2015 <= int(annee) <= 2100 else datetime.date.today().year
     choisis = {int(x) for x in form.getlist("lignes") if str(x).isdigit()}
-    # Nouvelle vérification au moment d'enregistrer (quelqu'un a pu s'inscrire entre-temps)
-    tels_existants = {normaliser_telephone(a.get("telephone")) for a in charger_adherents() if a.get("telephone")}
-    fiches, deja = [], 0
+
+    adherents = charger_adherents()
+    tels_existants = {normaliser_telephone(a.get("telephone")): a for a in adherents if a.get("telephone")}
+    par_id = {a["id"]: a for a in adherents}
+    fiches, existants, deja = [], [], 0
     for i, r in enumerate(donnees["lignes"]):
         if i not in choisis or r["etat"] == "ignore":
             continue
-        if r["telephone"] and r["telephone"] in tels_existants:
-            deja += 1
-            continue
-        tels_existants.add(r["telephone"]) if r["telephone"] else None
-        fiches.append(r)
+        if r["etat"] == "existant" and r["existant_id"] in par_id:
+            existants.append(r)
+        elif r["telephone"] and r["telephone"] in tels_existants:
+            deja += 1  # inscrit entre-temps
+        else:
+            if r["telephone"]:
+                tels_existants[r["telephone"]] = r
+            fiches.append(r)
     try:
-        n = inserer_fiches(fiches, debut) if fiches else 0
+        ids = inserer_fiches(fiches, debut) if fiches else {}
     except Exception:
         log.exception("Import membres")
-        return retour("tab-adherents", "Import impossible : exécutez d'abord le script supabase_migration.sql.", "erreur", request)
-    msg = f"{n} fiche(s) membre créée(s) ✓"
+        return retour("tab-adherents", "Import impossible : exécutez d'abord le script supabase_migration.sql dans Supabase.", "erreur", request)
+
+    # Historique des mois payés (régularisations validées, sans doublon)
+    cibles = [(ids.get(f["_email"]), f) for f in fiches] + [(r["existant_id"], r) for r in existants]
+    cibles = [(aid, r) for aid, r in cibles if aid and r["mois"]]
+    deja_payes = set()
+    if any(r["etat"] == "existant" for _, r in cibles):
+        for c in tout_charger("cotisations", "adherent_id,periode,statut_paiement"):
+            if c.get("statut_paiement") in ("valide", "en_attente"):
+                deja_payes.add((c.get("adherent_id"), str(c.get("periode", ""))[:7]))
+    historique = []
+    for aid, r in cibles:
+        mt = r["montant"] or montant_du(par_id.get(aid)) or COTISATION_MENSUELLE
+        for m in r["mois"]:
+            periode = f"{annee}-{m:02d}"
+            if (aid, periode) in deja_payes:
+                continue
+            deja_payes.add((aid, periode))
+            historique.append({"adherent_id": aid, "montant": mt, "periode": periode,
+                               "mode_paiement": "regularisation", "statut_paiement": "valide"})
+    # Montant mensuel des membres déjà inscrits qui n'en avaient pas
+    for r in existants:
+        a = par_id.get(r["existant_id"], {})
+        if r["montant"] and not a.get("cotisation_mensuelle"):
+            try:
+                supabase.table("adherents").update({"cotisation_mensuelle": r["montant"]}).eq("id", a["id"]).execute()
+            except Exception:
+                log.warning("Colonne cotisation_mensuelle absente")
+    try:
+        n_hist = inserer_historique(historique) if historique else 0
+    except Exception:
+        log.exception("Import historique")
+        return retour("tab-adherents", f"{len(fiches)} fiche(s) créée(s), mais l'historique des mois payés n'a pas pu être enregistré.",
+                      "erreur", request)
+    msg = f"{len(fiches)} fiche(s) créée(s) ✓"
+    if existants:
+        msg += f" · {len(existants)} membre(s) déjà inscrit(s) complété(s)"
+    if n_hist:
+        msg += f" · {n_hist} mois payé(s) enregistré(s)"
     if deja:
-        msg += f" — {deja} écartée(s) car inscrite(s) entre-temps"
+        msg += f" · {deja} écartée(s) car inscrite(s) entre-temps"
     return retour("tab-adherents", msg, request=request)
 
 
 @app.post("/admin/ajouter-membre")
 def ajouter_membre(request: Request, prenom: str = Form(""), nom: str = Form(""), telephone: str = Form(""),
-                   secteur: str = Form(""), debut: str = Form(""), csrf: str = Form("")):
+                   secteur: str = Form(""), debut: str = Form(""), csrf: str = Form(""), cotisation_mensuelle: str = Form("")):
     exiger(request, csrf, BUREAU)
-    prenom, nom, secteur = prenom.strip()[:60], nom.strip()[:60], secteur.strip()[:60]
+    prenom, nom, secteur = prenom.strip()[:60], nom.strip()[:60], secteur_canonique(secteur)[:60]
     tel = normaliser_telephone(telephone)
     if not (prenom or nom):
         return retour("tab-adherents", "Le nom est obligatoire.", "erreur", request)
@@ -2485,10 +2773,12 @@ def ajouter_membre(request: Request, prenom: str = Form(""), nom: str = Form("")
     if tel and trouver_par_telephone(tel):
         return retour("tab-adherents", "Ce numéro existe déjà dans l'application.", "erreur", request)
     cle = cle_nom(prenom, nom)
-    if any(cle_nom(a.get("prenom"), a.get("nom")) == cle for a in charger_adherents()) and not tel:
+    if not tel and any(cle_nom(a.get("prenom"), a.get("nom")) == cle and meme_secteur(a.get("secteur"), secteur)
+                       for a in charger_adherents()):
         return retour("tab-adherents", "Un membre porte déjà ce nom : ajoutez son numéro pour les distinguer.", "erreur", request)
     try:
-        inserer_fiches([{"prenom": prenom, "nom": nom, "telephone": tel, "secteur": secteur, "adresse": ""}],
+        inserer_fiches([{"prenom": prenom, "nom": nom, "telephone": tel, "secteur": secteur, "adresse": "",
+                         "montant": int(cotisation_mensuelle) if cotisation_mensuelle.strip().isdigit() else None}],
                        debut if periode_valide(debut) else periodes_recentes(MOIS_SUIVIS, datetime.date.today())[0])
     except Exception:
         log.exception("Ajout membre")
@@ -2543,6 +2833,107 @@ def modele_import(request: Request):
     buf.seek(0)
     return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              headers={"Content-Disposition": 'attachment; filename="modele_import_membres.xlsx"'})
+
+
+@app.post("/admin/harmoniser-secteurs")
+def harmoniser_secteurs(request: Request, csrf: str = Form("")):
+    exiger(request, csrf, BUREAU)
+    n = 0
+    for a in charger_adherents():
+        canon = secteur_canonique(a.get("secteur"))
+        if a.get("secteur") and canon in SECTEURS and canon != a["secteur"]:
+            supabase.table("adherents").update({"secteur": canon}).eq("id", a["id"]).execute()
+            n += 1
+    return retour("tab-adherents", f"{n} secteur(s) corrigé(s) ✓", request=request)
+
+
+@app.get("/admin/grille-annuelle.xlsx")
+def grille_annuelle(request: Request, annee: Optional[int] = None):
+    """Le tableau papier de chaque secteur (mois cochés V), totaux calculés par formules Excel."""
+    exiger(request, roles=BUREAU)
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    annee = annee if annee and 2015 <= annee <= 2100 else datetime.date.today().year
+    actifs = [a for a in charger_adherents() if a.get("statut") == "actif"]
+    payes = {}
+    for c in tout_charger("cotisations", "adherent_id,periode,statut_paiement"):
+        p = str(c.get("periode", ""))[:7]
+        if c.get("statut_paiement") == "valide" and p.startswith(f"{annee}-"):
+            payes.setdefault(c.get("adherent_id"), set()).add(int(p[5:7]))
+    par_secteur = {}
+    for a in actifs:
+        par_secteur.setdefault(secteur_canonique(a.get("secteur")) or "Sans secteur", []).append(a)
+    ordre = [x for x in SECTEURS if x in par_secteur] + sorted(x for x in par_secteur if x not in SECTEURS)
+
+    vert, blanc = PatternFill("solid", fgColor="065F46"), Font(bold=True, color="FFFFFF")
+    fond_v, fin = PatternFill("solid", fgColor="D1FAE5"), Side(style="thin", color="9CA3AF")
+    bord = Border(left=fin, right=fin, top=fin, bottom=fin)
+    mois_txt = ["JAN", "FEV", "MAR", "AVR", "MAI", "JUIN", "JUIL", "AOUT", "SEP", "OCT", "NOV", "DEC"]
+    wb = Workbook()
+    recap = wb.active
+    recap.title = "Récapitulatif"
+    lignes_recap = []
+    for sect in ordre:
+        ws = wb.create_sheet(sect[:31])
+        ws["A1"] = f"Cotisations {annee} — Liste {sect.upper()}"
+        ws["A1"].font = Font(bold=True, size=14)
+        ws.append([])
+        ws.append(["N°", "Prénoms et noms", "N° téléphone", "Cotis./mois"] + mois_txt + ["Nb mois", f"Montant à verser ({DEVISE})", "Compte"])
+        for c in ws[3]:
+            c.font, c.fill, c.border = blanc, vert, bord
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        membres = sorted(par_secteur[sect], key=lambda a: (str(a.get("prenom", "")).lower(), str(a.get("nom", "")).lower()))
+        for i, a in enumerate(membres, start=1):
+            r = ws.max_row + 1
+            pp = payes.get(a["id"], set())
+            ws.append([i, f"{a.get('prenom', '')} {a.get('nom', '')}".strip(), a.get("telephone") or "", montant_du(a)]
+                      + ["V" if m in pp else "" for m in range(1, 13)]
+                      + [f'=COUNTIF(E{r}:P{r},"V")', f"=(12-Q{r})*D{r}", "non" if sans_compte(a) else "oui"])
+            for c in ws[r]:
+                c.border = bord
+            for c in ws[r][4:16]:
+                c.alignment = Alignment(horizontal="center")
+                if c.value == "V":
+                    c.fill, c.font = fond_v, Font(bold=True, color="065F46")
+            ws.cell(row=r, column=4).number_format = ws.cell(row=r, column=18).number_format = "# ##0"
+        premier, dernier = 4, ws.max_row
+        ws.append(["", "TOTAL", f"{len(membres)} membres", ""] + [f'=COUNTIF({get_column_letter(4 + m)}{premier}:{get_column_letter(4 + m)}{dernier},"V")' for m in range(1, 13)]
+                  + [f"=SUM(Q{premier}:Q{dernier})", f"=SUM(R{premier}:R{dernier})", ""])
+        for c in ws[ws.max_row]:
+            c.font, c.border = Font(bold=True), bord
+        ws.cell(row=ws.max_row, column=18).number_format = "# ##0"
+        for col, w in zip(range(1, 20), [5, 28, 15, 11] + [5.5] * 12 + [8, 16, 8]):
+            ws.column_dimensions[get_column_letter(col)].width = w
+        ws.freeze_panes = "C4"
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth = 1
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToHeight = 0
+        lignes_recap.append((sect, f"='{ws.title}'!C{ws.max_row}", f"='{ws.title}'!Q{ws.max_row}", f"='{ws.title}'!R{ws.max_row}", len(membres)))
+    recap["A1"] = f"Récapitulatif général des cotisations {annee}"
+    recap["A1"].font = Font(bold=True, size=14)
+    recap.append([])
+    recap.append(["Secteur", "Membres", "Mois payés", f"Reste à verser ({DEVISE})"])
+    for c in recap[3]:
+        c.font, c.fill, c.border = blanc, vert, bord
+    for sect, _, mois_f, reste_f, n in lignes_recap:
+        recap.append([sect, n, mois_f, reste_f])
+    fin_l = recap.max_row
+    recap.append(["TOTAL GÉNÉRAL", f"=SUM(B4:B{fin_l})", f"=SUM(C4:C{fin_l})", f"=SUM(D4:D{fin_l})"])
+    for row in recap.iter_rows(min_row=4):
+        for c in row:
+            c.border = bord
+        row[3].number_format = "# ##0"
+    for c in recap[recap.max_row]:
+        c.font = Font(bold=True)
+    for col, w in zip("ABCD", (20, 10, 12, 22)):
+        recap.column_dimensions[col].width = w
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="grille_cotisations_{annee}.xlsx"'})
 
 
 # =====================================================================
